@@ -32,7 +32,7 @@ from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Optional, Set, Tuple
 from email.utils import parsedate_to_datetime
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import requests
 from google.oauth2.credentials import Credentials
@@ -167,6 +167,7 @@ GMAIL_QUERY = '''from:(
     citrini@substack.com OR
     swyx@substack.com OR
     swyx+ainews@substack.com OR
+    lspace@mail.beehiiv.com OR
     streetsignal@substack.com OR
     alphaseeker84@substack.com OR
     benjaminusagi267@substack.com
@@ -192,6 +193,7 @@ SOURCE_MAPPING = {
     'citrini@substack.com': 'Citrini',
     'swyx@substack.com': 'LatentSpace',
     'swyx+ainews@substack.com': 'LatentSpace',
+    'lspace@mail.beehiiv.com': 'LatentSpace',
     'streetsignal@substack.com': 'streetsignal',
     'alphaseeker84@substack.com': 'Elliot',
     'benjaminusagi267@substack.com': '本杰明',
@@ -299,6 +301,12 @@ TRANSLATION_SYSTEM_PROMPT = """你是一位专业的金融科技翻译专家，�
 def clean_url(url: str) -> str:
     if not url:
         return ""
+    # Opaque Beehiiv browser links may encode article identity in the query.
+    try:
+        if urlsplit(url).hostname == 'mail.beehiiv.com':
+            return url.split('#', 1)[0]
+    except ValueError:
+        pass  # Preserve existing cleanup behavior for malformed legacy input.
     return url.split('?')[0]
 
 def normalize_url(url: str) -> str:
@@ -450,8 +458,37 @@ def extract_tickers(subject: str, html_content: str, source: str) -> List[str]:
     return sorted(found_tickers)
 
 
-def extract_article_url(text: str) -> str:
+def extract_article_url(text: str, source: str = "") -> str:
     """提取文章 URL"""
+    if source == 'LatentSpace':
+        # Only explicit browser-copy markers identify this issue. An arbitrary
+        # /p/ link in the body may be an older issue shared by many new emails.
+        decoded = html.unescape(text)
+        candidates = []
+        for pattern in [
+            r'View in browser\s*\(\s*(https://[^\s\)]+)',
+            r'x-newsletter:\s*(https://[^\s<>"\']+)',
+            r'View this post on the web at\s+(https://[^\s<>"\']+)',
+        ]:
+            candidates.extend(m.group(1) for m in re.finditer(pattern, decoded, re.I))
+        for href, label in re.findall(r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', decoded, re.I | re.S):
+            label = re.sub(r'<[^>]+>', '', label)
+            if re.fullmatch(r'\s*(?:view in browser|read online|view online|view this post on the web)\s*', label, re.I):
+                candidates.append(href)
+        for candidate in candidates:
+            try:
+                parsed = urlsplit(candidate)
+            except ValueError:
+                continue
+            host = parsed.hostname or ''
+            if parsed.scheme != 'https' or parsed.username or parsed.password:
+                continue
+            if host == 'mail.beehiiv.com' or (
+                    (host in {'latent.space', 'www.latent.space'} or host.endswith('.substack.com'))
+                    and parsed.path.startswith('/p/')):
+                return clean_url(candidate)
+        # Existing Gmail-message and title/source/date dedup remain available.
+        return ""
     patterns = [
         r'View in browser\s*\(\s*(https://[^\s\)]+)',
         r'x-newsletter:\s*(https://[^\s]+)',
@@ -1894,7 +1931,9 @@ def sync_gmail_to_notion():
                 date_str = datetime.now().strftime("%Y-%m-%dT%H:%M")
 
             # 提取文章 URL
-            article_url = extract_article_url(body_text) or extract_article_url(body_html)
+            article_url = (extract_article_url(body_text + '\n' + body_html, sender_tag)
+                           if sender_tag == 'LatentSpace' else
+                           extract_article_url(body_text) or extract_article_url(body_html))
             article_url_norm = normalize_url(article_url) if article_url else ""
             validated_url = validate_and_fix_url(article_url) if article_url else None
 
