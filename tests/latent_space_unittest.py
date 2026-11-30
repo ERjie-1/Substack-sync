@@ -29,11 +29,28 @@ class LatentSpaceTests(unittest.TestCase):
             self.assertEqual(self.n['extract_sender_tag']('Latent Space <'+address+'>'), 'LatentSpace')
         self.assertEqual(self.n['DB2_EXCLUDED_SOURCES'], {'Robs', 'LatentSpace', '本杰明'})
         self.assertEqual(self.n['DEFAULT_SYNC_LOOKBACK_DAYS'], 21)
-    def test_canonical_beats_plain_text_redirect_and_tracking(self):
-        text = 'View in browser (https://mail.beehiiv.com/click?id=one)\n<a href="https://latent.space/p/agents?utm_source=email">Read</a>'
-        url = self.n['extract_article_url'](text, 'LatentSpace')
-        self.assertEqual(url, 'https://latent.space/p/agents')
-        self.assertEqual(self.n['normalize_url'](url+'/?utm_source=email'), url)
+    def test_explicit_current_issue_beats_body_older_article(self):
+        for marker in [
+            'View in browser (https://mail.beehiiv.com/click?id=current)',
+            '<a href="https://latent.space/p/current?utm_source=email">View in browser</a>',
+            'View this post on the web at https://swyx.substack.com/p/current?utm_source=email',
+        ]:
+            text = 'https://latent.space/p/older-article\n' + marker
+            url = self.n['extract_article_url'](text, 'LatentSpace')
+            self.assertIn('current', url)
+            self.assertNotIn('older', url)
+        self.assertEqual(self.n['normalize_url']('https://latent.space/p/current/?utm_source=email'), 'https://latent.space/p/current')
+    def test_two_issues_with_shared_old_link_keep_distinct_identity(self):
+        for kind in ['plain', 'html']:
+            urls = []
+            for issue in ['alpha', 'beta']:
+                link = 'https://mail.beehiiv.com/click?id=' + issue
+                marker = 'View in browser ('+link+')' if kind == 'plain' else '<a href="'+link+'">View in browser</a>'
+                urls.append(self.n['extract_article_url'](marker+'<p>See https://latent.space/p/common-older-issue</p>', 'LatentSpace'))
+            self.assertNotEqual(*urls)
+            self.assertTrue(all('common-older' not in u for u in urls))
+    def test_unmarked_body_link_does_not_become_issue_identity(self):
+        self.assertEqual(self.n['extract_article_url']('<a href="https://latent.space/p/older">Related reading</a>', 'LatentSpace'), '')
     def test_labeled_browser_redirect_keeps_identity_query(self):
         template = '<a href="https://mail.beehiiv.com/click?id={}&amp;token=fixture"><span>View in browser</span></a>'
         urls = [self.n['extract_article_url'](template.format(i), 'LatentSpace') for i in [1, 2]]
@@ -47,7 +64,7 @@ class LatentSpaceTests(unittest.TestCase):
                      '<a href="https://latent.space.evil.test/p/x">Read</a>']:
             self.assertEqual(self.n['extract_article_url'](text, 'LatentSpace'), '')
     def test_legacy_sources_url_behavior_unchanged(self):
-        self.assertEqual(self.n['extract_article_url']('https://swyx.substack.com/p/old-article?utm_source=x', 'LatentSpace'), 'https://swyx.substack.com/p/old-article')
+        self.assertEqual(self.n['extract_article_url']('View this post on the web at https://swyx.substack.com/p/old-article?utm_source=x', 'LatentSpace'), 'https://swyx.substack.com/p/old-article')
         self.assertEqual(self.n['extract_article_url']('View in browser (https://example.com/p/post?tracking=x)'), 'https://example.com/p/post')
         self.assertEqual(self.n['extract_article_url']('https://latent.space/p/new', 'Robs'), '')
     def test_malformed_legacy_cleanup_does_not_raise(self):

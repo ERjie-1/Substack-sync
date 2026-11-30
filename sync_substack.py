@@ -461,18 +461,34 @@ def extract_tickers(subject: str, html_content: str, source: str) -> List[str]:
 def extract_article_url(text: str, source: str = "") -> str:
     """提取文章 URL"""
     if source == 'LatentSpace':
-        # Prefer an explicit canonical article over an opaque tracking URL.
-        # Do not follow redirects or select arbitrary ad/unsubscribe links.
+        # Only explicit browser-copy markers identify this issue. An arbitrary
+        # /p/ link in the body may be an older issue shared by many new emails.
         decoded = html.unescape(text)
-        canonical = re.search(r'https://(?:www\.)?latent\.space/p/[^\s<>"\'?#&)]+', decoded, re.I)
-        if canonical:
-            return clean_url(canonical.group(0))
+        candidates = []
+        for pattern in [
+            r'View in browser\s*\(\s*(https://[^\s\)]+)',
+            r'x-newsletter:\s*(https://[^\s<>"\']+)',
+            r'View this post on the web at\s+(https://[^\s<>"\']+)',
+        ]:
+            candidates.extend(m.group(1) for m in re.finditer(pattern, decoded, re.I))
         for href, label in re.findall(r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', decoded, re.I | re.S):
             label = re.sub(r'<[^>]+>', '', label)
-            if re.fullmatch(r'\s*(?:view in browser|read online|view online)\s*', label, re.I):
-                parsed = urlsplit(href)
-                if parsed.scheme == 'https' and parsed.hostname == 'mail.beehiiv.com':
-                    return clean_url(href)
+            if re.fullmatch(r'\s*(?:view in browser|read online|view online|view this post on the web)\s*', label, re.I):
+                candidates.append(href)
+        for candidate in candidates:
+            try:
+                parsed = urlsplit(candidate)
+            except ValueError:
+                continue
+            host = parsed.hostname or ''
+            if parsed.scheme != 'https' or parsed.username or parsed.password:
+                continue
+            if host == 'mail.beehiiv.com' or (
+                    (host in {'latent.space', 'www.latent.space'} or host.endswith('.substack.com'))
+                    and parsed.path.startswith('/p/')):
+                return clean_url(candidate)
+        # Existing Gmail-message and title/source/date dedup remain available.
+        return ""
     patterns = [
         r'View in browser\s*\(\s*(https://[^\s\)]+)',
         r'x-newsletter:\s*(https://[^\s]+)',
