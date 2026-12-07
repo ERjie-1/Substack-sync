@@ -1,0 +1,336 @@
+"""Forward new complete originals through the existing DB2 client and schedule.
+
+Disabled without an explicit UTC/offset cutover. Never imports historical pages,
+never retries uncertain page writes, and never exports internal provenance.
+"""
+import copy
+import hashlib
+import json
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit
+
+import requests
+
+SOURCE_DB = '2e6a1f0a5b4880489a1bef0d3fd7b4f4'
+TARGET_DB = '2ec89a95fbc080759af0d75aedee3b18'
+MARKER = 'ALPHAENGINE_NEWSLETTER_V1 '
+FORBIDDEN = re.compile(r'alphaengine\.top|alphaengine_doc_id|ALPHAENGINE_', re.I)
+STATE_PATH = Path('sync_receipts/originals_state.json')
+MAX_IMAGE = 20 * 1024 * 1024
+
+
+def timestamp(value):
+    dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if dt.tzinfo is None:
+        raise ValueError('timestamp_timezone_required')
+    return dt
+
+
+def cutover():
+    raw = os.environ.get('SEMIANALYSIS_ORIGINALS_FROM', '').strip()
+    if not raw:
+        return None
+    timestamp(raw)
+    return raw
+
+
+def mail_db2_allowed(sender):
+    enabled = cutover()
+    return not (enabled and timestamp(enabled) <= datetime.now(timezone.utc)
+                and sender.casefold().replace(' ', '') == 'semianalysis')
+
+
+def save_state(state):
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_PATH.with_suffix('.tmp')
+    with tmp.open('w') as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STATE_PATH)
+
+
+def clean_external(payload):
+    if FORBIDDEN.search(json.dumps(payload, ensure_ascii=False)):
+        raise ValueError('internal_provenance_in_external_payload')
+
+
+def rich_text(block):
+    return ''.join(x.get('text', {}).get('content', x.get('plain_text', ''))
+                   for x in block[block['type']].get('rich_text', []))
+
+
+def read_blocks(api, page):
+    rows, cursor = [], None
+    while True:
+        query = {'page_size': 100}
+        if cursor:
+            query['start_cursor'] = cursor
+        result = api._request('GET', '/blocks/' + page + '/children?' + urlencode(query), {})
+        rows.extend(result['results'])
+        if not result.get('has_more'):
+            return rows
+        nxt = result.get('next_cursor')
+        if not nxt or nxt == cursor or len(rows) > 10000:
+            raise ValueError('block_pagination_incomplete')
+        cursor = nxt
+
+
+def query_all(api, database, payload):
+    rows, cursor = [], None
+    while True:
+        result = api.query_database(database, start_cursor=cursor, payload=payload)
+        rows.extend(result['results'])
+        if not result.get('has_more'):
+            return rows
+        nxt = result.get('next_cursor')
+        if not nxt or nxt == cursor or len(rows) > 10000:
+            raise ValueError('database_pagination_incomplete')
+        cursor = nxt
+
+
+def verified_original(page, blocks):
+    if any(b.get('has_children') for b in blocks):
+        raise ValueError('nested_source_not_supported')
+    markers = [(i, rich_text(b)) for i, b in enumerate(blocks)
+               if b['type'] == 'paragraph' and rich_text(b).startswith(MARKER)]
+    if len(markers) != 1 or markers[0][0] != len(blocks) - 1:
+        raise ValueError('source_completion_marker_invalid')
+    meta = json.loads(markers[0][1][len(MARKER):])
+    from canonical_markdown import document
+    content = document(meta, blocks[:-1])
+    if hashlib.sha256(content.encode()).hexdigest() != meta['sha256']:
+        restored = copy.deepcopy(blocks[:-1])
+        for b in restored:
+            if b['type'] == 'paragraph' and not rich_text(b):
+                b['paragraph']['rich_text'] = [{'type': 'text', 'text': {'content': '\u200b'}}]
+        content = document(meta, restored)
+        if hashlib.sha256(content.encode()).hexdigest() != meta['sha256']:
+            raise ValueError('source_body_hash_mismatch')
+    props = page['properties']
+    name = ''.join(x.get('plain_text', x.get('text', {}).get('content', ''))
+                   for x in props['Name']['title'])
+    if name != meta['title'] or props['Date']['date']['start'][:10] != meta['frontmatter']['date']:
+        raise ValueError('source_identity_mismatch')
+    fm = meta['frontmatter']
+    published = fm.get('published_at')
+    if not published or fm.get('published_at_basis') != 'original_html_time':
+        raise ValueError('original_publication_time_unknown')
+    timestamp(published)
+    return meta, blocks[:-1]
+
+
+def image_bytes(url):
+    parsed = urlsplit(url)
+    if (parsed.scheme != 'https' or parsed.hostname != 'wechat.alphaengine.top'
+            or parsed.path != '/kmpsummary/api/v1/summary/file/stream'
+            or parsed.username or parsed.password or parsed.port not in (None, 443)):
+        raise ValueError('image_origin_not_allowlisted')
+    session = requests.Session()
+    session.trust_env = False
+    with session.get(url, timeout=30, allow_redirects=False, stream=True) as response:
+        if response.status_code != 200:
+            raise ValueError('image_download_failed')
+        chunks, size = [], 0
+        for chunk in response.iter_content(65536):
+            size += len(chunk)
+            if size > MAX_IMAGE:
+                raise ValueError('image_over_single_part_limit')
+            chunks.append(chunk)
+    data = b''.join(chunks)
+    if data.startswith(b'\xff\xd8\xff'):
+        mime, suffix = 'image/jpeg', '.jpg'
+    elif data.startswith(b'\x89PNG\r\n\x1a\n'):
+        mime, suffix = 'image/png', '.png'
+    elif data[:6] in (b'GIF87a', b'GIF89a'):
+        mime, suffix = 'image/gif', '.gif'
+    elif data.startswith(b'RIFF') and data[8:12] == b'WEBP':
+        mime, suffix = 'image/webp', '.webp'
+    else:
+        raise ValueError('image_bytes_not_supported')
+    return data, mime, suffix
+
+
+def upload_image(api, data, mime, suffix):
+    # Same DB2 token; fixed official endpoint, no source URL is sent to Notion.
+    headers = {'Authorization': 'Bearer ' + api.token, 'Notion-Version': '2026-12-01'}
+    name = hashlib.sha256(data).hexdigest() + suffix
+    response = requests.post(api.BASE_URL + '/file_uploads', headers=headers,
+                             json={'mode': 'single_part', 'filename': name, 'content_type': mime},
+                             timeout=30, allow_redirects=False)
+    if response.status_code != 200:
+        raise ValueError('file_upload_create_failed')
+    upload_id = response.json().get('id', '')
+    if not re.fullmatch(r'[0-9a-f-]{36}', upload_id):
+        raise ValueError('file_upload_id_invalid')
+    response = requests.post(api.BASE_URL + '/file_uploads/' + upload_id + '/send',
+                             headers=headers, files={'file': (name, data, mime)},
+                             timeout=90, allow_redirects=False)
+    if response.status_code != 200 or response.json().get('status') != 'uploaded':
+        raise ValueError('file_upload_send_failed')
+    return upload_id
+
+
+def external_blocks(blocks, image_loader, image_uploader):
+    out, cache = [], {}
+    for original in blocks:
+        kind = original['type']
+        if kind == 'image':
+            url = original[kind].get('external', {}).get('url')
+            if not url:
+                raise ValueError('source_image_not_external')
+            if url not in cache:
+                data, mime, suffix = image_loader(url)
+                cache[url] = image_uploader(data, mime, suffix)
+            block = {'object': 'block', 'type': 'image', 'image': {
+                'type': 'file_upload', 'file_upload': {'id': cache[url]},
+                'caption': copy.deepcopy(original[kind].get('caption', []))}}
+        elif kind in ('paragraph', 'heading_1', 'heading_2', 'heading_3', 'bulleted_list_item'):
+            rt = []
+            for item in original[kind].get('rich_text', []):
+                if item.get('type', 'text') != 'text':
+                    raise ValueError('unsupported_rich_text')
+                rt.append({k: copy.deepcopy(item[k]) for k in ('type', 'text', 'annotations') if k in item})
+            block = {'object': 'block', 'type': kind, kind: {'rich_text': rt}}
+        else:
+            raise ValueError('unsupported_source_block')
+        clean_external(block)
+        out.append(block)
+    return out
+
+
+def properties(meta):
+    payload = {'Name': {'title': [{'type': 'text', 'text': {'content': meta['title']}}]},
+               'Date': {'date': {'start': meta['frontmatter']['published_at']}},
+               'URL': {'url': None}, '发件人': {'select': {'name': 'SemiAnalysis'}},
+               '类型': {'select': {'name': '文章'}}}
+    clean_external(payload)
+    return payload
+
+
+def title_key(page):
+    value = ''.join(x.get('plain_text', x.get('text', {}).get('content', ''))
+                    for x in page['properties']['Name']['title'])
+    return re.sub(r'\s+', ' ', value).strip().casefold()
+
+
+def verify_schema(api, database):
+    data = api._request('GET', '/databases/' + database, {})
+    if data.get('id', '').replace('-', '') != TARGET_DB:
+        raise ValueError('recipient_database_mismatch')
+    for name, kind in {'Name': 'title', 'Date': 'date', 'URL': 'url', '发件人': 'select', '类型': 'select'}.items():
+        if data.get('properties', {}).get(name, {}).get('type') != kind:
+            raise ValueError('recipient_schema_mismatch')
+
+
+def forward(source, target, source_db, target_db, state, enabled_from,
+            save=save_state, image_loader=image_bytes, image_uploader=None):
+    start = timestamp(enabled_from)
+    if source_db.replace('-', '') != SOURCE_DB or target_db.replace('-', '') != TARGET_DB:
+        raise ValueError('database_binding_mismatch')
+    if state.get('enabled_from') != enabled_from or state.get('target') != TARGET_DB:
+        raise ValueError('state_binding_mismatch')
+    verify_schema(target, target_db)
+    sender_filter = {'or': [{'property': '发件人', 'select': {'equals': v}}
+                            for v in ('Semianalysis', 'SemiAnalysis', 'semianalysis')]}
+    candidates = query_all(source, source_db, {'filter': {'and': [sender_filter,
+        {'timestamp': 'created_time', 'created_time': {'on_or_after': enabled_from}}]}})
+    # Query all matching recipient titles, including pre-cutover mail copies.
+    existing = query_all(target, target_db, {'filter': sender_filter})
+    titles = {title_key(p) for p in existing}
+    results = []
+    for page in candidates:
+        key = page['id']
+        row = state['documents'].get(key)
+        if row:
+            results.append({'source_page_id': key, 'status': row['status']})
+            continue  # complete and all uncertain writes are terminal until reviewed
+        status = (page['properties'].get('状态', {}).get('select') or {}).get('name')
+        if status == '处理中':
+            results.append({'source_page_id': key, 'status': 'source_in_progress'})
+            continue
+        try:
+            meta, source_blocks = verified_original(page, read_blocks(source, key))
+            published = timestamp(meta['frontmatter']['published_at'])
+            if published < start:
+                results.append({'source_page_id': key, 'status': 'before_activation'})
+                continue
+            if published > datetime.now(timezone.utc):
+                raise ValueError('publication_in_future')
+            normalized = re.sub(r'\s+', ' ', meta['title']).strip().casefold()
+            if normalized in titles:
+                results.append({'source_page_id': key, 'status': 'existing_title_needs_review'})
+                continue
+            # Preflight text before any upload. Images are replaced only after validation.
+            for b in source_blocks:
+                if b['type'] != 'image':
+                    clean_external(b)
+            props = properties(meta)
+            upload = image_uploader or (lambda data, mime, suffix: upload_image(target, data, mime, suffix))
+            blocks = external_blocks(source_blocks, image_loader, upload)
+            clean_external({'properties': props, 'children': blocks})
+            row = {'status': 'create_intent', 'source_sha256': meta['sha256'],
+                   'published_at': meta['frontmatter']['published_at'], 'total_blocks': len(blocks)}
+            state['documents'][key] = row
+            save(state)  # Intent survives any unknown create/append outcome.
+            def progress(page_id, count, total):
+                row.update(status='partial', page_id=page_id, blocks_confirmed=count)
+                save(state)
+            result = target.create_page_with_all_blocks(target_db, props, blocks, progress_callback=progress)
+            if not result.get('id'):
+                raise ValueError('page_create_unconfirmed')
+            # Read back properties and every block, rather than trusting HTTP success.
+            actual_page = target._request('GET', '/pages/' + result['id'], {})
+            actual_blocks = read_blocks(target, result['id'])
+            clean_external({'properties': actual_page['properties'], 'blocks': actual_blocks})
+            if len(actual_blocks) != len(blocks):
+                raise ValueError('recipient_block_count_mismatch')
+            for expected, actual in zip(blocks, actual_blocks):
+                if expected['type'] != actual['type']:
+                    raise ValueError('recipient_block_type_mismatch')
+                if expected['type'] == 'image':
+                    if actual['image'].get('type') != 'file':
+                        raise ValueError('recipient_image_not_hosted')
+                elif rich_text(expected) != rich_text(actual):
+                    raise ValueError('recipient_text_mismatch')
+            if title_key(actual_page) != normalized:
+                raise ValueError('recipient_title_mismatch')
+            got_date = actual_page['properties']['Date']['date']['start']
+            if timestamp(got_date) != published:
+                raise ValueError('recipient_publication_time_mismatch')
+            row.update(status='complete', page_id=result['id'], blocks_confirmed=len(blocks))
+            save(state)
+            titles.add(normalized)
+            results.append({'source_page_id': key, 'status': 'complete', 'page_id': result['id']})
+        except Exception as exc:
+            if row is not None:
+                row['status'] = 'needs_reconciliation'
+                save(state)
+            results.append({'source_page_id': key, 'status': 'held', 'error_type': type(exc).__name__})
+    return results
+
+
+def main():
+    enabled = cutover()
+    if not enabled:
+        print('Original forwarding disabled')
+        return
+    # This file must be seeded/restored by the fail-closed Actions restore step.
+    state = json.loads(STATE_PATH.read_text())
+    from sync_substack import NotionAPI, NOTION_API_TOKEN, NOTION_API_TOKEN_2, NOTION_DATABASE_ID, NOTION_DATABASE_ID_2
+    if not NOTION_API_TOKEN or not NOTION_API_TOKEN_2:
+        raise ValueError('notion_credentials_missing')
+    rows = forward(NotionAPI(NOTION_API_TOKEN), NotionAPI(NOTION_API_TOKEN_2),
+                   NOTION_DATABASE_ID, NOTION_DATABASE_ID_2, state, enabled)
+    receipt = {'enabled_from': enabled, 'results': rows}
+    STATE_PATH.with_name('originals_receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+    print(json.dumps(receipt))
+    if any(r['status'] in ('held', 'needs_reconciliation', 'create_intent', 'partial', 'existing_title_needs_review') for r in rows):
+        raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    main()

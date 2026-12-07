@@ -1,0 +1,194 @@
+import copy
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import originals_forward as f
+import restore_originals_state as restore
+from canonical_markdown import document
+
+START = '2026-12-07T00:00:00Z'
+PUBLISHED = '2026-12-07T01:00:00+00:00'
+
+def text_block(text):
+    return {'object': 'block', 'type': 'paragraph', 'paragraph': {'rich_text': [{'type': 'text', 'text': {'content': text}}]}}
+
+def sample(published=PUBLISHED, status='已处理'):
+    body = [text_block('Full original paragraph'), text_block('完整译文'),
+            {'object': 'block', 'type': 'image', 'image': {'type': 'external', 'external': {'url': 'https://wechat.alphaengine.top/kmpsummary/api/v1/summary/file/stream?file_path=a.jpg'}}}]
+    fm = {'date': '2026-12-07', 'published_at': published, 'published_at_basis': 'original_html_time', 'alphaengine_doc_id': '123'}
+    meta = {'title': 'Synthetic original', 'frontmatter': fm}
+    meta['sha256'] = hashlib.sha256(document(meta, body).encode()).hexdigest()
+    blocks = body + [text_block(f.MARKER + json.dumps(meta))]
+    page = {'id': 'source-1', 'properties': {'Name': {'title': [{'text': {'content': meta['title']}}]},
+             'Date': {'date': {'start': fm['date']}}, '状态': {'select': {'name': status}}}}
+    return page, blocks
+
+class API:
+    def __init__(self, source=False):
+        self.source = source
+        self.page, self.blocks = sample()
+        self.existing = []
+        self.creates = 0
+        self.uploaded = 0
+        self.mode = None
+        self.filters = []
+    def query_database(self, database, start_cursor=None, payload=None):
+        self.filters.append(payload)
+        return {'results': [self.page] if self.source else self.existing, 'has_more': False}
+    def _request(self, method, path, body):
+        if path.startswith('/databases/'):
+            return {'id': f.TARGET_DB, 'properties': {k: {'type': v} for k,v in
+              {'Name':'title','Date':'date','URL':'url','发件人':'select','类型':'select'}.items()}}
+        if path.startswith('/pages/'):
+            return self.created
+        return {'results': self.blocks, 'has_more': False}
+    def create_page_with_all_blocks(self, database, props, blocks, progress_callback):
+        self.creates += 1
+        if self.mode == 'create_unknown':
+            raise TimeoutError()
+        self.created = {'id': 'target-1', 'properties': copy.deepcopy(props)}
+        progress_callback('target-1', 0, len(blocks))
+        if self.mode == 'append_unknown':
+            raise TimeoutError()
+        self.blocks = copy.deepcopy(blocks)
+        for b in self.blocks:
+            if b['type'] == 'image':
+                b['image'] = {'type':'file','file':{'url':'https://files.notion.so/test.jpg'}}
+        if self.mode == 'text_drift':
+            self.blocks[0] = text_block('truncated')
+        progress_callback('target-1', len(blocks), len(blocks))
+        return {'id':'target-1'}
+
+def state():
+    return {'schema':'originals_state.v1','target':f.TARGET_DB,'enabled_from':START,'documents':{}}
+
+class ForwardTests(unittest.TestCase):
+    def setUp(self):
+        self.src, self.dst, self.state = API(True), API(), state()
+        self.saved = []
+    def run_forward(self):
+        return f.forward(self.src, self.dst, f.SOURCE_DB, f.TARGET_DB, self.state, START,
+                         save=lambda d:self.saved.append(copy.deepcopy(d)),
+                         image_loader=lambda u:(b'jpeg','image/jpeg','.jpg'),
+                         image_uploader=lambda *a:'12345678-1234-1234-1234-123456789abc')
+    def test_full_text_timestamp_images_and_processed_source(self):
+        result = self.run_forward()
+        self.assertEqual(result[0]['status'], 'complete')
+        self.assertEqual(self.dst.created['properties']['Date']['date']['start'], PUBLISHED)
+        self.assertIsNone(self.dst.created['properties']['URL']['url'])
+        self.assertEqual(f.rich_text(self.dst.blocks[0]), 'Full original paragraph')
+        self.assertEqual(len(self.dst.blocks), 3)
+        self.assertNotIn('待处理', json.dumps(self.src.filters,ensure_ascii=False))
+        f.clean_external(self.dst.created)
+        self.assertEqual(self.saved[0]['documents']['source-1']['status'],'create_intent')
+    def test_no_history(self):
+        self.src.page,self.src.blocks = sample('2026-12-06T23:59:59Z')
+        self.assertEqual(self.run_forward()[0]['status'],'before_activation')
+        self.assertEqual(self.dst.creates,0)
+    def test_processing_is_not_ready(self):
+        self.src.page,self.src.blocks = sample(status='处理中')
+        self.assertEqual(self.run_forward()[0]['status'],'source_in_progress')
+        self.assertEqual(self.dst.creates,0)
+    def test_missing_time_is_held(self):
+        self.src.page,self.src.blocks = sample(None)
+        self.assertEqual(self.run_forward()[0]['status'],'held')
+        self.assertEqual(self.dst.creates,0)
+    def test_unknown_create_never_replayed(self):
+        self.dst.mode='create_unknown'
+        self.run_forward();self.run_forward()
+        self.assertEqual(self.dst.creates,1)
+        self.assertEqual(self.state['documents']['source-1']['status'],'needs_reconciliation')
+    def test_unknown_append_keeps_page_never_recreates(self):
+        self.dst.mode='append_unknown'
+        self.run_forward();self.run_forward()
+        self.assertEqual(self.dst.creates,1)
+        self.assertEqual(self.state['documents']['source-1']['page_id'],'target-1')
+    def test_repeat_completed_zero_writes(self):
+        self.run_forward();self.run_forward()
+        self.assertEqual(self.dst.creates,1)
+    def test_existing_mail_title_no_duplicate(self):
+        self.dst.existing=[self.src.page]
+        self.assertEqual(self.run_forward()[0]['status'],'existing_title_needs_review')
+        self.assertEqual(self.dst.creates,0)
+    def test_wrong_database_no_query_or_write(self):
+        with self.assertRaises(ValueError):
+            f.forward(self.src,self.dst,f.SOURCE_DB,'wrong',self.state,START)
+        self.assertEqual(self.dst.filters,[])
+    def test_source_corruption_rejected(self):
+        self.src.blocks[0]=text_block('lost text')
+        self.assertEqual(self.run_forward()[0]['status'],'held')
+        self.assertEqual(self.dst.creates,0)
+    def test_injected_internal_text_rejected(self):
+        for payload in ['alphaengine.top','ALPHAENGINE_NEWSLETTER_V1','alphaengine_doc_id']:
+            with self.assertRaises(ValueError):f.clean_external({'text':payload})
+    def test_bad_readback_not_complete(self):
+        self.dst.mode='text_drift'
+        self.run_forward()
+        self.assertEqual(self.state['documents']['source-1']['status'],'needs_reconciliation')
+    def test_naive_timestamp_rejected(self):
+        with self.assertRaises(ValueError):f.timestamp('2026-12-07T01:00:00')
+    def test_mail_single_owner_and_disabled_compatibility(self):
+        with patch.dict(os.environ,{'SEMIANALYSIS_ORIGINALS_FROM':START}):
+            self.assertFalse(f.mail_db2_allowed('SemiAnalysis'))
+            self.assertFalse(f.mail_db2_allowed('Semianalysis'))
+            self.assertTrue(f.mail_db2_allowed('Citrini'))
+        with patch.dict(os.environ,{'SEMIANALYSIS_ORIGINALS_FROM':''}):
+            self.assertTrue(f.mail_db2_allowed('SemiAnalysis'))
+    def test_image_unsafe_origin(self):
+        for url in ['http://localhost/a','https://example.com/a','https://wechat.alphaengine.top.evil/a']:
+            with self.assertRaises(ValueError):f.image_bytes(url)
+
+class RestoreTests(unittest.TestCase):
+    def setUp(self):
+        self.env=patch.dict(os.environ,{'SEMIANALYSIS_ORIGINALS_FROM':START,'GITHUB_REPOSITORY':'ERjie-1/Substack-sync','GITHUB_RUN_ID':'100'})
+        self.env.start();self.addCleanup(self.env.stop)
+        self.previous={'id':99,'status':'completed','created_at':'2026-12-07T00:01:00Z'}
+        self.raw=self.make_zip(state())
+        self.artifact={'id':1,'name':'substack-sync-receipt-99','expired':False,'digest':'sha256:'+hashlib.sha256(self.raw).hexdigest()}
+    def make_zip(self, data):
+        out=io.BytesIO()
+        with zipfile.ZipFile(out,'w') as z:z.writestr('originals_state.json',json.dumps(data))
+        return out.getvalue()
+    def fetch(self,path):
+        if path.endswith('/runs/100'):return {'event':'schedule','head_branch':'main'}
+        if '/artifacts?' in path:return {'artifacts':[self.artifact]}
+        return {'workflow_runs':[self.previous]}
+    def test_failed_previous_receipt_restores_uncertainty(self):
+        data=state();data['documents']['source-1']={'status':'create_intent'}
+        self.raw=self.make_zip(data);self.artifact['digest']='sha256:'+hashlib.sha256(self.raw).hexdigest()
+        self.previous['conclusion']='failure'
+        with patch.object(restore,'save_state') as save:
+            restored=restore.restore(self.fetch,lambda a:self.raw)
+        self.assertEqual(restored['documents']['source-1']['status'],'create_intent')
+        save.assert_called_once()
+    def test_missing_previous_artifact_never_resets(self):
+        self.artifact['expired']=True
+        with self.assertRaises(ValueError),patch.object(restore,'save_state') as save:
+            restore.restore(self.fetch,lambda a:self.raw)
+        save.assert_not_called()
+    def test_inflight_previous_holds(self):
+        self.previous['status']='in_progress'
+        with self.assertRaises(ValueError):restore.restore(self.fetch,lambda a:self.raw)
+    def test_first_run_seeds_only_before_activation(self):
+        self.previous['created_at']='2026-12-06T23:59:59Z'
+        out=io.BytesIO()
+        with zipfile.ZipFile(out,'w') as z:z.writestr('legacy_receipt.json','{}')
+        self.raw=out.getvalue();self.artifact['digest']='sha256:'+hashlib.sha256(self.raw).hexdigest()
+        with patch.object(restore,'save_state'):
+            self.assertEqual(restore.restore(self.fetch,lambda a:self.raw)['documents'],{})
+    def test_digest_tamper_holds(self):
+        with self.assertRaises(ValueError):restore.restore(self.fetch,lambda a:b'bad')
+    def test_cutover_change_does_not_reset(self):
+        data=state();data['enabled_from']='2026-12-06T00:00:00Z'
+        self.raw=self.make_zip(data);self.artifact['digest']='sha256:'+hashlib.sha256(self.raw).hexdigest()
+        with self.assertRaises(ValueError):restore.restore(self.fetch,lambda a:self.raw)
+
+if __name__=='__main__':unittest.main()
