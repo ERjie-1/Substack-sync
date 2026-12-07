@@ -6,7 +6,11 @@ identifiers, or the completion marker. URL stays null. Date preserves the verifi
 original HTML timestamp with offset. Source pages can already be archived by the
 Articles consumer; only the producer's `处理中` status prevents forwarding.
 The source and recipient are queried using each database's existing sender
-options. Writes use the recipient's existing sender and article type options.
+options. Writes require the recipient's existing `Article` type. If the recipient
+has no matching sender option, there is no sender-filtered lookup for that run.
+The first eligible page submits `semianalysis` by name, which lets Notion add the
+option with the existing write permission. Titles created within that run are
+checked in memory. Later runs use the existing sender option for title lookup.
 A producer detail URL or producer marker identifies an original.
 Ordinary mail is skipped. Identified originals still require a complete marker
 and verified body.

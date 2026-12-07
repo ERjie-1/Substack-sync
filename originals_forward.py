@@ -232,7 +232,7 @@ def database_properties(api, database, expected):
     return data.get('properties', {})
 
 
-def sender_options(schema):
+def sender_options(schema, *, allow_missing=False):
     sender = schema.get('发件人', {})
     if sender.get('type') != 'select':
         raise ValueError('sender_schema_mismatch')
@@ -240,7 +240,7 @@ def sender_options(schema):
         option['name'] for option in sender['select']['options']
         if option['name'].casefold().replace(' ', '') == 'semianalysis'
     ))
-    if not names:
+    if not names and not allow_missing:
         raise ValueError('semianalysis_sender_option_missing')
     return names
 
@@ -263,26 +263,21 @@ def forward(source, target, source_db, target_db, state, enabled_from,
         if target_schema.get(name, {}).get('type') != kind:
             raise ValueError('recipient_schema_mismatch')
     source_senders = sender_options(source_schema)
-    target_senders = sender_options(target_schema)
-    # Keep the established recipient spelling when present. Multiple ambiguous
-    # alternatives must be reconciled before selecting a write destination.
-    if 'SemiAnalysis' in target_senders:
-        target_sender = 'SemiAnalysis'
-    elif len(target_senders) == 1:
-        target_sender = target_senders[0]
-    else:
+    target_senders = sender_options(target_schema, allow_missing=True)
+    if len(target_senders) > 1:
         raise ValueError('recipient_sender_option_ambiguous')
-    article_types = {option['name'] for option in target_schema['类型']['select']['options']}
-    if 'Article' in article_types:
-        article_type = 'Article'  # Same value used by the existing mail route.
-    elif '文章' in article_types:
-        article_type = '文章'
-    else:
+    target_sender = target_senders[0] if target_senders else 'semianalysis'
+    article_type = 'Article'
+    if not any(option['name'] == article_type
+               for option in target_schema['类型']['select']['options']):
         raise ValueError('recipient_article_type_option_missing')
     candidates = query_all(source, source_db, {'filter': {'and': [sender_filter(source_senders),
         {'timestamp': 'created_time', 'created_time': {'on_or_after': enabled_from}}]}})
-    # Query all matching recipient titles, including pre-cutover mail copies.
-    existing = query_all(target, target_db, {'filter': sender_filter(target_senders)})
+    # A missing select option cannot be queried. The first eligible page
+    # will create it by name; later runs query all matching recipient titles.
+    existing = []
+    if target_senders:
+        existing = query_all(target, target_db, {'filter': sender_filter(target_senders)})
     titles = {title_key(p) for p in existing}
     results = []
     for page in candidates:

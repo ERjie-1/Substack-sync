@@ -38,6 +38,7 @@ class API:
         self.page, self.blocks = sample()
         self.existing = []
         self.sender_options = ['semianalysis' if source else 'Semianalysis']
+        self.article_types = ['Article', 'Chat']
         self.other_pages = {}
         self.creates = 0
         self.uploaded = 0
@@ -59,7 +60,7 @@ class API:
                       {'Name': 'title', 'Date': 'date', 'URL': 'url', '类型': 'select'}.items()}
             schema['发件人'] = {'type': 'select', 'select': {
                 'options': [{'name': name} for name in self.sender_options]}}
-            schema['类型']['select'] = {'options': [{'name': 'Article'}, {'name': 'Chat'}]}
+            schema['类型']['select'] = {'options': [{'name': name} for name in self.article_types]}
             return {'id': f.SOURCE_DB if self.source else f.TARGET_DB, 'properties': schema}
         if path.startswith('/pages/'):
             return self.created
@@ -71,6 +72,10 @@ class API:
         if self.mode == 'create_unknown':
             raise TimeoutError()
         self.created = {'id': 'target-1', 'properties': copy.deepcopy(props)}
+        sender = props['发件人']['select']['name']
+        if sender not in self.sender_options:
+            self.sender_options.append(sender)
+        self.existing.append(self.created)
         progress_callback('target-1', 0, len(blocks))
         if self.mode == 'append_unknown':
             raise TimeoutError()
@@ -109,20 +114,56 @@ class ForwardTests(unittest.TestCase):
         self.assertEqual(self.saved[0]['documents']['source-1']['status'],'create_intent')
     def test_each_database_queries_and_writes_its_existing_sender(self):
         self.src.sender_options.append('Citrini')
-        self.dst.sender_options.extend(['Citrini', 'SemiAnalysis'])
+        self.dst.sender_options.append('Citrini')
         self.assertEqual(self.run_forward()[0]['status'], 'complete')
         source_filter = self.src.filters[0]['filter']['and'][0]
         self.assertEqual(source_filter['select']['equals'], 'semianalysis')
-        self.assertEqual([clause['select']['equals'] for clause in self.dst.filters[0]['filter']['or']],
-                         ['Semianalysis', 'SemiAnalysis'])
-        self.assertEqual(self.dst.created['properties']['发件人']['select']['name'], 'SemiAnalysis')
+        self.assertEqual(self.dst.filters[0]['filter']['select']['equals'], 'Semianalysis')
+        self.assertEqual(self.dst.created['properties']['发件人']['select']['name'], 'Semianalysis')
 
-    def test_missing_sender_option_stops_before_query(self):
-        self.dst.sender_options = ['Citrini']
+    def test_main_still_requires_sender_option(self):
+        self.src.sender_options = ['Citrini']
         with self.assertRaisesRegex(ValueError, 'sender_option_missing'):
             self.run_forward()
         self.assertEqual(self.src.filters + self.dst.filters, [])
         self.assertEqual(self.dst.creates, 0)
+
+    def test_ambiguous_recipient_sender_options_hold(self):
+        self.dst.sender_options.append('SemiAnalysis')
+        with self.assertRaisesRegex(ValueError, 'recipient_sender_option_ambiguous'):
+            self.run_forward()
+        self.assertEqual(self.src.filters + self.dst.filters, [])
+        self.assertEqual(self.dst.creates, 0)
+
+    def test_recipient_article_type_must_exist(self):
+        self.dst.article_types = ['Chat']
+        with self.assertRaisesRegex(ValueError, 'recipient_article_type_option_missing'):
+            self.run_forward()
+        self.assertEqual(self.dst.creates, 0)
+
+    def test_first_run_with_no_eligible_original_leaves_options_untouched(self):
+        self.dst.sender_options = ['Citrini']
+        self.src.page, self.src.blocks = sample('2026-12-06T23:59:59Z')
+        self.assertEqual(self.run_forward()[0]['status'], 'before_activation')
+        self.assertEqual(self.dst.filters, [])
+        self.assertEqual(self.dst.creates, 0)
+        self.assertEqual(self.dst.sender_options, ['Citrini'])
+
+    def test_first_eligible_page_creates_sender_option_and_dedup_remains(self):
+        self.dst.sender_options = ['Citrini']
+        duplicate = copy.deepcopy(self.src.page)
+        duplicate['id'] = 'source-2'
+        self.src.other_pages[duplicate['id']] = (duplicate, self.src.blocks)
+        self.assertEqual([r['status'] for r in self.run_forward()],
+                         ['complete', 'existing_title_needs_review'])
+        self.assertEqual(self.dst.filters, [])
+        self.assertEqual(self.dst.sender_options, ['Citrini', 'semianalysis'])
+        self.assertEqual(self.dst.created['properties']['发件人']['select']['name'], 'semianalysis')
+        self.assertEqual(self.dst.created['properties']['类型']['select']['name'], 'Article')
+        self.assertEqual([r['status'] for r in self.run_forward()],
+                         ['complete', 'existing_title_needs_review'])
+        self.assertEqual(self.dst.filters[0]['filter']['select']['equals'], 'semianalysis')
+        self.assertEqual(self.dst.creates, 1)
 
     def test_mixed_mail_complete_and_incomplete_originals_two_windows(self):
         for key, url, blocks in (
