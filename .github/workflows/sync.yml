@@ -245,10 +245,34 @@ jobs:
           NOTION_DATABASE_ID_2: ${{ secrets.NOTION_DATABASE_ID_2 }}
         run: python originals_forward.py
 
+      - name: Restore TMTB Weekly forwarding journal
+        id: tmtb_weekly_state
+        continue-on-error: true
+        if: github.event_name == 'schedule' && github.run_attempt == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ORIGINALS_ROUTE: tmtb_weekly
+          TMTB_WEEKLY_ORIGINALS_FROM: ${{ vars.TMTB_WEEKLY_ORIGINALS_FROM }}
+        run: python restore_originals_state.py
+
+      - name: Forward new TMTB Weekly originals to the second database
+        id: tmtb_weekly_forward
+        continue-on-error: true
+        if: github.event_name == 'schedule' && github.run_attempt == '1' && steps.tmtb_weekly_state.outcome == 'success'
+        env:
+          ORIGINALS_ROUTE: tmtb_weekly
+          TMTB_WEEKLY_ORIGINALS_FROM: ${{ vars.TMTB_WEEKLY_ORIGINALS_FROM }}
+          NOTION_API_TOKEN: ${{ secrets.NOTION_API_TOKEN }}
+          NOTION_DATABASE_ID: ${{ secrets.NOTION_DATABASE_ID }}
+          NOTION_API_TOKEN_2: ${{ secrets.NOTION_API_TOKEN_2 }}
+          NOTION_DATABASE_ID_2: ${{ secrets.NOTION_DATABASE_ID_2 }}
+        run: python originals_forward.py
+
       - name: Run sync script
         id: sync
         env:
           SEMIANALYSIS_ORIGINALS_FROM: ${{ vars.SEMIANALYSIS_ORIGINALS_FROM }}
+          TMTB_WEEKLY_ORIGINALS_FROM: ${{ vars.TMTB_WEEKLY_ORIGINALS_FROM }}
           NOTION_API_TOKEN: ${{ secrets.NOTION_API_TOKEN }}
           NOTION_DATABASE_ID: ${{ github.event.inputs.notion_database_id || secrets.NOTION_DATABASE_ID }}
           NOTION_API_TOKEN_2: ${{ secrets.NOTION_API_TOKEN_2 }}
@@ -305,5 +329,5 @@ jobs:
           fi
 
       - name: Preserve original forwarding failure status
-        if: always() && (steps.originals_state.outcome == 'failure' || steps.originals_forward.outcome == 'failure')
+        if: always() && (steps.originals_state.outcome == 'failure' || steps.originals_forward.outcome == 'failure' || steps.tmtb_weekly_state.outcome == 'failure' || steps.tmtb_weekly_forward.outcome == 'failure')
         run: exit 1

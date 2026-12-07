@@ -2099,7 +2099,8 @@ def sync_gmail_to_notion():
             # 清理无效链接
             content_blocks = sanitize_blocks_for_notion(content_blocks)
 
-            db2_applicable = bool(notion2 and sender_tag not in DB2_EXCLUDED_SOURCES and mail_db2_allowed(sender_tag))
+            db2_applicable = bool(notion2 and sender_tag not in DB2_EXCLUDED_SOURCES
+                                  and mail_db2_allowed(sender_tag, subject))
             bounded_page_complete = False
 
             # A bounded URL lookup must prove the page is incomplete before
@@ -2352,7 +2353,7 @@ def sync_gmail_to_notion():
                 write_message_ledger(message_ledger)
 
                 # 同步到数据库2 (Robs 仅同步到 DB1)
-                if notion2 and sender_tag not in DB2_EXCLUDED_SOURCES and mail_db2_allowed(sender_tag):
+                if db2_applicable:
                     try:
                         def persist_db2_progress(page_id, blocks_appended, total_blocks):
                             message_ledger[gmail_message_id].update({
