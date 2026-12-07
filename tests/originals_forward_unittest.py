@@ -16,6 +16,8 @@ from canonical_markdown import document
 
 START = '2026-12-07T00:00:00Z'
 PUBLISHED = '2026-12-07T01:00:00+00:00'
+WEEKLY_START = '2026-11-29T17:00:00Z'
+ISSUE_DATE = '2026-12-07'
 PRODUCER_URL = 'https://www.alphaengine.top/api/v1/kmpsummary/summary/detail/123/true'
 
 def text_block(text):
@@ -24,10 +26,15 @@ def text_block(text):
 def segmented_text(*segments):
     return [{'type': 'text', 'text': {'content': segment}} for segment in segments]
 
-def sample(published=PUBLISHED, status='已处理', title='Synthetic original', tags=None):
+def sample(published=PUBLISHED, status='已处理', title='Synthetic original', tags=None,
+           issue_date=ISSUE_DATE):
     body = [text_block('Full original paragraph'), text_block('完整译文'),
             {'object': 'block', 'type': 'image', 'image': {'type': 'external', 'external': {'url': 'https://wechat.alphaengine.top/kmpsummary/api/v1/summary/file/stream?file_path=a.jpg'}}}]
-    fm = {'date': '2026-12-07', 'published_at': published, 'published_at_basis': 'original_html_time', 'alphaengine_doc_id': '123'}
+    fm = {'date': issue_date, 'alphaengine_doc_id': '123'}
+    if published is not None:
+        fm.update(published_at=published, published_at_basis='original_html_time')
+    else:
+        fm['date_basis'] = 'alphaengine_publish_time_unverified_original_date'
     if tags:
         fm['tags'] = tags
     meta = {'title': title, 'frontmatter': fm}
@@ -323,12 +330,13 @@ class WeeklyForwardTests(unittest.TestCase):
         self.src, self.dst = API(True), API()
         self.src.sender_options = ['TMTB']
         self.dst.sender_options = ['tmtbreakout']
-        self.src.page, self.src.blocks = sample(title='TMTB Weekly', tags=['source/TMTB'])
-        self.weekly_state = {**state(), 'route': f.TMTB_WEEKLY.activation_variable}
+        self.src.page, self.src.blocks = sample(published=None, title='TMTB Weekly', tags=['source/TMTB'])
+        self.weekly_state = {**state(), 'route': f.TMTB_WEEKLY.activation_variable,
+                             'enabled_from': WEEKLY_START}
         self.upload_image = Mock(return_value='12345678-1234-1234-1234-123456789abc')
 
     def forward(self):
-        return f.forward(self.src, self.dst, f.SOURCE_DB, f.TARGET_DB, self.weekly_state, START,
+        return f.forward(self.src, self.dst, f.SOURCE_DB, f.TARGET_DB, self.weekly_state, WEEKLY_START,
                          save=lambda data: None, image_loader=lambda url: (b'jpeg', 'image/jpeg', '.jpg'),
                          image_uploader=self.upload_image,
                          route=f.TMTB_WEEKLY)
@@ -344,7 +352,9 @@ class WeeklyForwardTests(unittest.TestCase):
         props = self.dst.created['properties']
         self.assertEqual(props['发件人']['select']['name'], 'tmtbreakout')
         self.assertEqual(props['类型']['select']['name'], 'Article')
-        self.assertEqual(props['Date']['date']['start'], PUBLISHED)
+        self.assertEqual(props['Date']['date']['start'], ISSUE_DATE)
+        self.assertEqual(self.weekly_state['documents']['source-1']['issue_date'], ISSUE_DATE)
+        self.assertNotIn('published_at', self.weekly_state['documents']['source-1'])
         self.assertIsNone(props['URL']['url'])
         self.assertEqual(len(self.dst.blocks), 3)
         f.clean_external({'blocks': self.dst.blocks, 'props': props})
@@ -374,7 +384,7 @@ class WeeklyForwardTests(unittest.TestCase):
     def test_split_internal_source_in_body_or_caption_is_rejected_before_upload(self):
         for kind in ('paragraph', 'image'):
             with self.subTest(kind=kind):
-                self.src.page, self.src.blocks = sample(title='TMTB Weekly', tags=['source/TMTB'])
+                self.src.page, self.src.blocks = sample(published=None, title='TMTB Weekly', tags=['source/TMTB'])
                 self.set_visible_text(kind, segmented_text('x' * 995 + 'Alpha', 'Engine'))
                 self.assertEqual(self.forward()[0]['status'], 'held')
                 self.upload_image.assert_not_called()
@@ -387,14 +397,18 @@ class WeeklyForwardTests(unittest.TestCase):
         self.assertEqual(self.forward()[0]['status'], 'needs_reconciliation')
         self.assertEqual(self.dst.creates, 1)
 
-    def test_non_weekly_and_old_weekly_and_missing_time_never_write(self):
-        for title, time, expected in (
-            ('TMTB Morning Wrap', PUBLISHED, 'non_weekly_skipped'),
-            ('TMTB Weekly', '2026-12-06T21:00:00Z', 'before_activation'),
-            ('TMTB Weekly', None, 'held'),
+    def test_non_weekly_same_day_old_future_and_invalid_issue_dates_never_write(self):
+        for title, issue_date, expected in (
+            ('TMTB Morning Wrap', ISSUE_DATE, 'non_weekly_skipped'),
+            ('TMTB Weekly', '2026-11-29', 'before_activation'),
+            ('TMTB Weekly', '2026-11-30', 'before_activation'),
+            ('TMTB Weekly', '2099-12-07', 'held'),
+            ('TMTB Weekly', '2026-12-99', 'held'),
         ):
-            with self.subTest(title=title, published=time):
-                self.src.page, self.src.blocks = sample(published=time, title=title, tags=['source/TMTB'])
+            with self.subTest(title=title, issue_date=issue_date):
+                self.src.page, self.src.blocks = sample(
+                    published=None, title=title, tags=['source/TMTB'], issue_date=issue_date,
+                )
                 self.assertEqual(self.forward()[0]['status'], expected)
         self.assertEqual(self.dst.creates, 0)
 

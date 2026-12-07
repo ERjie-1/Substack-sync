@@ -69,15 +69,15 @@ Do not declare delivery until the first new original is observed in the target.
 
 TMTB Weekly uses the same bound databases, image hosting and receipt pipeline,
 with a separate journal and production variable `TMTB_WEEKLY_ORIGINALS_FROM`.
-Leave this variable unset until the recipient's sender options and the
-publication evidence are confirmed. The required sender is `tmtbreakout`.
+Leave this variable unset until the recipient's sender options are confirmed.
+The required sender is `tmtbreakout`.
 An existing alias with a different spelling holds the route pending alignment.
 If there is no alias, the first eligible page may add `tmtbreakout` by name.
 
 Only producer originals with a TMTB Weekly title and the TMTB source tag are
-eligible. The verified original publication timestamp must be on or after the
-independent activation instant. An ingest date, a collection time, or a provider
-timestamp without a verified timezone does not qualify. Mail to DB1 and other
+eligible. The issue date in the verified source record must be strictly later
+than the Singapore calendar date of activation. The recipient Date is written
+as YYYY-MM-DD with no invented time of day. Mail to DB1 and other
 TMTB mail keep their existing behavior. Once enabled, only TMTB Weekly mail is
 excluded from DB2. For recurring titles, existing copies within one publication
 day hold for review while earlier weekly editions do not suppress a new issue.

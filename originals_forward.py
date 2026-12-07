@@ -167,12 +167,23 @@ def verified_original(page, blocks):
                    for x in props['Name']['title'])
     if name != meta['title'] or props['Date']['date']['start'][:10] != meta['frontmatter']['date']:
         raise ValueError('source_identity_mismatch')
-    fm = meta['frontmatter']
+    return meta, blocks[:-1]
+
+
+def publication_value(fm, route):
+    if route.weekly_only:
+        if 'source/TMTB' not in fm.get('tags', []):
+            raise ValueError('tmtb_source_tag_mismatch')
+        issue_date = fm.get('date', '')
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', issue_date):
+            raise ValueError('tmtb_issue_date_missing_or_invalid')
+        date.fromisoformat(issue_date)
+        return issue_date
     published = fm.get('published_at')
     if not published or fm.get('published_at_basis') != 'original_html_time':
         raise ValueError('original_publication_time_unknown')
     timestamp(published)
-    return meta, blocks[:-1]
+    return published
 
 
 def image_bytes(url):
@@ -254,9 +265,9 @@ def external_blocks(blocks, image_loader, image_uploader):
     return out
 
 
-def properties(meta, sender, article_type):
+def properties(meta, sender, article_type, publication):
     payload = {'Name': {'title': [{'type': 'text', 'text': {'content': meta['title']}}]},
-               'Date': {'date': {'start': meta['frontmatter']['published_at']}},
+               'Date': {'date': {'start': publication}},
                'URL': {'url': None}, '发件人': {'select': {'name': sender}},
                '类型': {'select': {'name': article_type}}}
     clean_external(payload)
@@ -305,6 +316,7 @@ def forward(source, target, source_db, target_db, state, enabled_from,
     if save is None:
         save = lambda data: save_state(data, route)
     start = timestamp(enabled_from)
+    cutover_date = start.astimezone(SGT).date()
     if source_db.replace('-', '') != SOURCE_DB or target_db.replace('-', '') != TARGET_DB:
         raise ValueError('database_binding_mismatch')
     if not state_matches(state, enabled_from, route):
@@ -372,22 +384,29 @@ def forward(source, target, source_db, target_db, state, enabled_from,
                 results.append({'source_page_id': key, 'status': 'source_in_progress'})
                 continue
             meta, source_blocks = verified_original(page, source_blocks)
-            if route.weekly_only and 'source/TMTB' not in meta['frontmatter'].get('tags', []):
-                raise ValueError('tmtb_source_tag_mismatch')
-            published = timestamp(meta['frontmatter']['published_at'])
-            if published < start:
+            publication = publication_value(meta['frontmatter'], route)
+            now = datetime.now(timezone.utc)
+            if route.weekly_only:
+                day = date.fromisoformat(publication)
+                before_activation = day <= cutover_date
+                in_future = day > now.astimezone(SGT).date()
+            else:
+                day = None
+                published = timestamp(publication)
+                before_activation = published < start
+                in_future = published > now
+            if before_activation:
                 results.append({'source_page_id': key, 'status': 'before_activation'})
                 continue
-            if published > datetime.now(timezone.utc):
+            if in_future:
                 raise ValueError('publication_in_future')
             normalized = re.sub(r'\s+', ' ', meta['title']).strip().casefold()
-            day = edition_day(meta['frontmatter']['published_at']) if route.weekly_only else None
             previous_days = titles.get(normalized, set())
             if None in previous_days or any(abs((day - old).days) <= 1 for old in previous_days):
                 results.append({'source_page_id': key, 'status': 'existing_title_needs_review'})
                 continue
             # Check all recipient-visible text before uploading images.
-            props = properties(meta, target_sender, article_type)
+            props = properties(meta, target_sender, article_type, publication)
             clean_external(props, route)
             for b in source_blocks:
                 clean_external(b['image'].get('caption', []) if b['type'] == 'image' else b, route)
@@ -397,7 +416,8 @@ def forward(source, target, source_db, target_db, state, enabled_from,
             blocks = external_blocks(source_blocks, image_loader, upload)
             clean_external({'properties': props, 'children': blocks}, route)
             row = {'status': 'create_intent', 'source_sha256': meta['sha256'],
-                   'published_at': meta['frontmatter']['published_at'], 'total_blocks': len(blocks)}
+                   'total_blocks': len(blocks)}
+            row['issue_date' if route.weekly_only else 'published_at'] = publication
             state['documents'][key] = row
             save(state)  # Intent survives any unknown create/append outcome.
             def progress(page_id, count, total):
@@ -434,7 +454,10 @@ def forward(source, target, source_db, target_db, state, enabled_from,
             if actual_properties['URL']['url'] is not None:
                 raise ValueError('recipient_url_not_blank')
             got_date = actual_properties['Date']['date']['start']
-            if timestamp(got_date) != published:
+            if route.weekly_only:
+                if got_date != publication:
+                    raise ValueError('recipient_issue_date_mismatch')
+            elif timestamp(got_date) != published:
                 raise ValueError('recipient_publication_time_mismatch')
             row.update(status='complete', page_id=result['id'], blocks_confirmed=len(blocks))
             save(state)
