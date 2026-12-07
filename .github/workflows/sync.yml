@@ -227,7 +227,7 @@ jobs:
       - name: Restore original forwarding journal
         id: originals_state
         continue-on-error: true
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' && github.run_attempt == '1'
         env:
           GH_TOKEN: ${{ github.token }}
           SEMIANALYSIS_ORIGINALS_FROM: ${{ vars.SEMIANALYSIS_ORIGINALS_FROM }}
@@ -236,7 +236,7 @@ jobs:
       - name: Forward new complete originals to existing second database
         id: originals_forward
         continue-on-error: true
-        if: github.event_name == 'schedule' && steps.originals_state.outcome == 'success'
+        if: github.event_name == 'schedule' && github.run_attempt == '1' && steps.originals_state.outcome == 'success'
         env:
           SEMIANALYSIS_ORIGINALS_FROM: ${{ vars.SEMIANALYSIS_ORIGINALS_FROM }}
           NOTION_API_TOKEN: ${{ secrets.NOTION_API_TOKEN }}
@@ -279,7 +279,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: substack-sync-receipt-${{ github.run_id }}
+          name: substack-sync-receipt-${{ github.run_id }}${{ github.event_name == 'schedule' && github.run_attempt != '1' && format('-mail-attempt-{0}', github.run_attempt) || '' }}
           path: sync_receipts/
           if-no-files-found: warn
 

@@ -16,6 +16,7 @@ from canonical_markdown import document
 
 START = '2026-12-07T00:00:00Z'
 PUBLISHED = '2026-12-07T01:00:00+00:00'
+PRODUCER_URL = 'https://www.alphaengine.top/api/v1/kmpsummary/summary/detail/123/true'
 
 def text_block(text):
     return {'object': 'block', 'type': 'paragraph', 'paragraph': {'rich_text': [{'type': 'text', 'text': {'content': text}}]}}
@@ -28,7 +29,7 @@ def sample(published=PUBLISHED, status='已处理'):
     meta['sha256'] = hashlib.sha256(document(meta, body).encode()).hexdigest()
     blocks = body + [text_block(f.MARKER + json.dumps(meta))]
     page = {'id': 'source-1', 'properties': {'Name': {'title': [{'text': {'content': meta['title']}}]},
-             'Date': {'date': {'start': fm['date']}}, '状态': {'select': {'name': status}}}}
+             'Date': {'date': {'start': fm['date']}}, 'URL': {'url': PRODUCER_URL}, '状态': {'select': {'name': status}}}}
     return page, blocks
 
 class API:
@@ -36,20 +37,35 @@ class API:
         self.source = source
         self.page, self.blocks = sample()
         self.existing = []
+        self.sender_options = ['semianalysis' if source else 'Semianalysis']
+        self.other_pages = {}
         self.creates = 0
         self.uploaded = 0
         self.mode = None
         self.filters = []
     def query_database(self, database, start_cursor=None, payload=None):
         self.filters.append(payload)
-        return {'results': [self.page] if self.source else self.existing, 'has_more': False}
+        query = payload['filter']
+        if self.source:
+            query = query['and'][0]
+        clauses = query.get('or', [query])
+        if any(clause['select']['equals'] not in self.sender_options for clause in clauses):
+            raise ValueError('mock_http_400_unknown_select_option')
+        pages = [self.page, *(page for page, _ in self.other_pages.values())] if self.source else self.existing
+        return {'results': pages, 'has_more': False}
     def _request(self, method, path, body):
         if path.startswith('/databases/'):
-            return {'id': f.TARGET_DB, 'properties': {k: {'type': v} for k,v in
-              {'Name':'title','Date':'date','URL':'url','发件人':'select','类型':'select'}.items()}}
+            schema = {k: {'type': v} for k, v in
+                      {'Name': 'title', 'Date': 'date', 'URL': 'url', '类型': 'select'}.items()}
+            schema['发件人'] = {'type': 'select', 'select': {
+                'options': [{'name': name} for name in self.sender_options]}}
+            schema['类型']['select'] = {'options': [{'name': 'Article'}, {'name': 'Chat'}]}
+            return {'id': f.SOURCE_DB if self.source else f.TARGET_DB, 'properties': schema}
         if path.startswith('/pages/'):
             return self.created
-        return {'results': self.blocks, 'has_more': False}
+        page_id = path.split('/')[2]
+        blocks = self.other_pages[page_id][1] if page_id in self.other_pages else self.blocks
+        return {'results': blocks, 'has_more': False}
     def create_page_with_all_blocks(self, database, props, blocks, progress_callback):
         self.creates += 1
         if self.mode == 'create_unknown':
@@ -84,11 +100,48 @@ class ForwardTests(unittest.TestCase):
         self.assertEqual(result[0]['status'], 'complete')
         self.assertEqual(self.dst.created['properties']['Date']['date']['start'], PUBLISHED)
         self.assertIsNone(self.dst.created['properties']['URL']['url'])
+        self.assertEqual(self.dst.created['properties']['发件人']['select']['name'], 'Semianalysis')
+        self.assertEqual(self.dst.created['properties']['类型']['select']['name'], 'Article')
         self.assertEqual(f.rich_text(self.dst.blocks[0]), 'Full original paragraph')
         self.assertEqual(len(self.dst.blocks), 3)
         self.assertNotIn('待处理', json.dumps(self.src.filters,ensure_ascii=False))
         f.clean_external(self.dst.created)
         self.assertEqual(self.saved[0]['documents']['source-1']['status'],'create_intent')
+    def test_each_database_queries_and_writes_its_existing_sender(self):
+        self.src.sender_options.append('Citrini')
+        self.dst.sender_options.extend(['Citrini', 'SemiAnalysis'])
+        self.assertEqual(self.run_forward()[0]['status'], 'complete')
+        source_filter = self.src.filters[0]['filter']['and'][0]
+        self.assertEqual(source_filter['select']['equals'], 'semianalysis')
+        self.assertEqual([clause['select']['equals'] for clause in self.dst.filters[0]['filter']['or']],
+                         ['Semianalysis', 'SemiAnalysis'])
+        self.assertEqual(self.dst.created['properties']['发件人']['select']['name'], 'SemiAnalysis')
+
+    def test_missing_sender_option_stops_before_query(self):
+        self.dst.sender_options = ['Citrini']
+        with self.assertRaisesRegex(ValueError, 'sender_option_missing'):
+            self.run_forward()
+        self.assertEqual(self.src.filters + self.dst.filters, [])
+        self.assertEqual(self.dst.creates, 0)
+
+    def test_mixed_mail_complete_and_incomplete_originals_two_windows(self):
+        for key, url, blocks in (
+            ('mail', 'https://newsletter.example/p/article', [text_block('Mail copy')]),
+            ('mail-no-url', None, [text_block('Mail copy without a URL')]),
+            ('bad-original', PRODUCER_URL, [text_block('Original missing its completion marker')]),
+            ('damaged-marker', None, [text_block(f.MARKER.rstrip())]),
+        ):
+            page, _ = sample()
+            page['id'] = key
+            page['properties']['URL']['url'] = url
+            self.src.other_pages[key] = (page, blocks)
+        expected = {'source-1': 'complete', 'mail': 'non_original_skipped',
+                    'mail-no-url': 'non_original_skipped', 'bad-original': 'held',
+                    'damaged-marker': 'held'}
+        for _ in range(2):
+            self.assertEqual({r['source_page_id']: r['status'] for r in self.run_forward()}, expected)
+        self.assertEqual(self.dst.creates, 1)
+
     def test_no_history(self):
         self.src.page,self.src.blocks = sample('2026-12-06T23:59:59Z')
         self.assertEqual(self.run_forward()[0]['status'],'before_activation')
@@ -148,7 +201,7 @@ class ForwardTests(unittest.TestCase):
 
 class RestoreTests(unittest.TestCase):
     def setUp(self):
-        self.env=patch.dict(os.environ,{'SEMIANALYSIS_ORIGINALS_FROM':START,'GITHUB_REPOSITORY':'ERjie-1/Substack-sync','GITHUB_RUN_ID':'100'})
+        self.env=patch.dict(os.environ,{'SEMIANALYSIS_ORIGINALS_FROM':START,'GITHUB_REPOSITORY':'ERjie-1/Substack-sync','GITHUB_RUN_ID':'100','GITHUB_RUN_ATTEMPT':'1'})
         self.env.start();self.addCleanup(self.env.stop)
         self.previous={'id':99,'status':'completed','created_at':'2026-12-07T00:01:00Z'}
         self.raw=self.make_zip(state())
@@ -161,6 +214,18 @@ class RestoreTests(unittest.TestCase):
         if path.endswith('/runs/100'):return {'event':'schedule','head_branch':'main'}
         if '/artifacts?' in path:return {'artifacts':[self.artifact]}
         return {'workflow_runs':[self.previous]}
+    def test_rerun_cannot_restore_or_enter_original_forwarding(self):
+        with patch.dict(os.environ, {'GITHUB_RUN_ATTEMPT': '2'}), \
+                patch.object(restore, 'api') as fetch, patch.object(restore, 'save_state') as save, \
+                patch.object(Path, 'read_text') as read_state:
+            with self.assertRaisesRegex(ValueError, 'first_run_attempt'):
+                restore.restore(fetch)
+            with self.assertRaisesRegex(ValueError, 'first_run_attempt'):
+                f.main()
+        fetch.assert_not_called()
+        save.assert_not_called()
+        read_state.assert_not_called()
+
     def test_failed_previous_receipt_restores_uncertainty(self):
         data=state();data['documents']['source-1']={'status':'create_intent'}
         self.raw=self.make_zip(data);self.artifact['digest']='sha256:'+hashlib.sha256(self.raw).hexdigest()

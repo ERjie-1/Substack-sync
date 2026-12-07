@@ -4,7 +4,12 @@ The second database receives the existing complete bilingual body with images, u
 its Name / Date / URL / 发件人 / 类型 fields. It never receives source-system URLs,
 identifiers, or the completion marker. URL stays null. Date preserves the verified
 original HTML timestamp with offset. Source pages can already be archived by the
-Articles consumer; only the producer's `处理中` status prevents reading.
+Articles consumer; only the producer's `处理中` status prevents forwarding.
+The source and recipient are queried using each database's existing sender
+options. Writes use the recipient's existing sender and article type options.
+A producer detail URL or producer marker identifies an original.
+Ordinary mail is skipped. Identified originals still require a complete marker
+and verified body.
 
 Disabled by default. After review and installing the producer timestamp change,
 set the production environment variable `SEMIANALYSIS_ORIGINALS_FROM` to the exact
@@ -35,7 +40,10 @@ immediately prior scheduled run's receipt must be recovered with its artifact
 SHA-256 verified. A pre-activation predecessor allows first initialization.
 Missing/expired/corrupt receipts after activation are a hold, even if that run
 failed or was cancelled. Never select an older successful run to bypass it.
-A change to the activation value cannot reset an existing journal.
+A change to the activation value cannot reset an existing journal. Journal
+restoration and forwarding run only on the first attempt of a scheduled run.
+GitHub reruns may process mail and store a separate mail receipt. They cannot
+replace the first attempt's forwarding journal.
 
 A durable create intent is written before calling the reused page client. All
 unknown creates and partial writes remain held with their known page ID; they are

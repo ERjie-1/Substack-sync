@@ -8,7 +8,7 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -17,6 +17,9 @@ import requests
 SOURCE_DB = '2e6a1f0a5b4880489a1bef0d3fd7b4f4'
 TARGET_DB = '2ec89a95fbc080759af0d75aedee3b18'
 MARKER = 'ALPHAENGINE_NEWSLETTER_V1 '
+ORIGINAL_URL = re.compile(
+    r'https://www\.alphaengine\.top/api/v1/kmpsummary/summary/detail/[^/?#]+/true'
+)
 FORBIDDEN = re.compile(r'alphaengine\.top|alphaengine_doc_id|ALPHAENGINE_', re.I)
 STATE_PATH = Path('sync_receipts/originals_state.json')
 MAX_IMAGE = 20 * 1024 * 1024
@@ -35,6 +38,11 @@ def cutover():
         return None
     timestamp(raw)
     return raw
+
+
+def require_first_attempt():
+    if os.environ.get('GITHUB_RUN_ATTEMPT') != '1':
+        raise ValueError('originals_require_first_run_attempt')
 
 
 def mail_db2_allowed(sender):
@@ -202,11 +210,11 @@ def external_blocks(blocks, image_loader, image_uploader):
     return out
 
 
-def properties(meta):
+def properties(meta, sender, article_type):
     payload = {'Name': {'title': [{'type': 'text', 'text': {'content': meta['title']}}]},
                'Date': {'date': {'start': meta['frontmatter']['published_at']}},
-               'URL': {'url': None}, '发件人': {'select': {'name': 'SemiAnalysis'}},
-               '类型': {'select': {'name': '文章'}}}
+               'URL': {'url': None}, '发件人': {'select': {'name': sender}},
+               '类型': {'select': {'name': article_type}}}
     clean_external(payload)
     return payload
 
@@ -217,13 +225,29 @@ def title_key(page):
     return re.sub(r'\s+', ' ', value).strip().casefold()
 
 
-def verify_schema(api, database):
+def database_properties(api, database, expected):
     data = api._request('GET', '/databases/' + database, {})
-    if data.get('id', '').replace('-', '') != TARGET_DB:
-        raise ValueError('recipient_database_mismatch')
-    for name, kind in {'Name': 'title', 'Date': 'date', 'URL': 'url', '发件人': 'select', '类型': 'select'}.items():
-        if data.get('properties', {}).get(name, {}).get('type') != kind:
-            raise ValueError('recipient_schema_mismatch')
+    if data.get('id', '').replace('-', '') != expected:
+        raise ValueError('database_schema_binding_mismatch')
+    return data.get('properties', {})
+
+
+def sender_options(schema):
+    sender = schema.get('发件人', {})
+    if sender.get('type') != 'select':
+        raise ValueError('sender_schema_mismatch')
+    names = list(dict.fromkeys(
+        option['name'] for option in sender['select']['options']
+        if option['name'].casefold().replace(' ', '') == 'semianalysis'
+    ))
+    if not names:
+        raise ValueError('semianalysis_sender_option_missing')
+    return names
+
+
+def sender_filter(names):
+    filters = [{'property': '发件人', 'select': {'equals': name}} for name in names]
+    return filters[0] if len(filters) == 1 else {'or': filters}
 
 
 def forward(source, target, source_db, target_db, state, enabled_from,
@@ -233,13 +257,32 @@ def forward(source, target, source_db, target_db, state, enabled_from,
         raise ValueError('database_binding_mismatch')
     if state.get('enabled_from') != enabled_from or state.get('target') != TARGET_DB:
         raise ValueError('state_binding_mismatch')
-    verify_schema(target, target_db)
-    sender_filter = {'or': [{'property': '发件人', 'select': {'equals': v}}
-                            for v in ('Semianalysis', 'SemiAnalysis', 'semianalysis')]}
-    candidates = query_all(source, source_db, {'filter': {'and': [sender_filter,
+    source_schema = database_properties(source, source_db, SOURCE_DB)
+    target_schema = database_properties(target, target_db, TARGET_DB)
+    for name, kind in {'Name': 'title', 'Date': 'date', 'URL': 'url', '类型': 'select'}.items():
+        if target_schema.get(name, {}).get('type') != kind:
+            raise ValueError('recipient_schema_mismatch')
+    source_senders = sender_options(source_schema)
+    target_senders = sender_options(target_schema)
+    # Keep the established recipient spelling when present. Multiple ambiguous
+    # alternatives must be reconciled before selecting a write destination.
+    if 'SemiAnalysis' in target_senders:
+        target_sender = 'SemiAnalysis'
+    elif len(target_senders) == 1:
+        target_sender = target_senders[0]
+    else:
+        raise ValueError('recipient_sender_option_ambiguous')
+    article_types = {option['name'] for option in target_schema['类型']['select']['options']}
+    if 'Article' in article_types:
+        article_type = 'Article'  # Same value used by the existing mail route.
+    elif '文章' in article_types:
+        article_type = '文章'
+    else:
+        raise ValueError('recipient_article_type_option_missing')
+    candidates = query_all(source, source_db, {'filter': {'and': [sender_filter(source_senders),
         {'timestamp': 'created_time', 'created_time': {'on_or_after': enabled_from}}]}})
     # Query all matching recipient titles, including pre-cutover mail copies.
-    existing = query_all(target, target_db, {'filter': sender_filter})
+    existing = query_all(target, target_db, {'filter': sender_filter(target_senders)})
     titles = {title_key(p) for p in existing}
     results = []
     for page in candidates:
@@ -248,12 +291,25 @@ def forward(source, target, source_db, target_db, state, enabled_from,
         if row:
             results.append({'source_page_id': key, 'status': row['status']})
             continue  # complete and all uncertain writes are terminal until reviewed
-        status = (page['properties'].get('状态', {}).get('select') or {}).get('name')
-        if status == '处理中':
-            results.append({'source_page_id': key, 'status': 'source_in_progress'})
-            continue
         try:
-            meta, source_blocks = verified_original(page, read_blocks(source, key))
+            props = page['properties']
+            url = props.get('URL', {}).get('url') or ''
+            producer_url = ORIGINAL_URL.fullmatch(url)
+            status = (props.get('状态', {}).get('select') or {}).get('name')
+            if producer_url and status == '处理中':
+                results.append({'source_page_id': key, 'status': 'source_in_progress'})
+                continue
+            source_blocks = read_blocks(source, key)
+            if not producer_url and not any(
+                b['type'] == 'paragraph' and rich_text(b).startswith(MARKER.rstrip())
+                for b in source_blocks
+            ):
+                results.append({'source_page_id': key, 'status': 'non_original_skipped'})
+                continue
+            if status == '处理中':
+                results.append({'source_page_id': key, 'status': 'source_in_progress'})
+                continue
+            meta, source_blocks = verified_original(page, source_blocks)
             published = timestamp(meta['frontmatter']['published_at'])
             if published < start:
                 results.append({'source_page_id': key, 'status': 'before_activation'})
@@ -268,7 +324,7 @@ def forward(source, target, source_db, target_db, state, enabled_from,
             for b in source_blocks:
                 if b['type'] != 'image':
                     clean_external(b)
-            props = properties(meta)
+            props = properties(meta, target_sender, article_type)
             upload = image_uploader or (lambda data, mime, suffix: upload_image(target, data, mime, suffix))
             blocks = external_blocks(source_blocks, image_loader, upload)
             clean_external({'properties': props, 'children': blocks})
@@ -298,7 +354,14 @@ def forward(source, target, source_db, target_db, state, enabled_from,
                     raise ValueError('recipient_text_mismatch')
             if title_key(actual_page) != normalized:
                 raise ValueError('recipient_title_mismatch')
-            got_date = actual_page['properties']['Date']['date']['start']
+            actual_properties = actual_page['properties']
+            actual_sender = (actual_properties['发件人'].get('select') or {}).get('name')
+            if actual_sender != target_sender:
+                raise ValueError('recipient_sender_mismatch')
+            actual_type = (actual_properties['类型'].get('select') or {}).get('name')
+            if actual_type != article_type:
+                raise ValueError('recipient_article_type_mismatch')
+            got_date = actual_properties['Date']['date']['start']
             if timestamp(got_date) != published:
                 raise ValueError('recipient_publication_time_mismatch')
             row.update(status='complete', page_id=result['id'], blocks_confirmed=len(blocks))
@@ -318,6 +381,7 @@ def main():
     if not enabled:
         print('Original forwarding disabled')
         return
+    require_first_attempt()
     # This file must be seeded/restored by the fail-closed Actions restore step.
     state = json.loads(STATE_PATH.read_text())
     from sync_substack import NotionAPI, NOTION_API_TOKEN, NOTION_API_TOKEN_2, NOTION_DATABASE_ID, NOTION_DATABASE_ID_2

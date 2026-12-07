@@ -9,7 +9,7 @@ import zipfile
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 import requests
-from originals_forward import cutover, timestamp, save_state, TARGET_DB
+from originals_forward import cutover, require_first_attempt, timestamp, save_state, TARGET_DB
 
 
 def api(path):
@@ -26,6 +26,7 @@ def restore(fetch=api, download=None):
     enabled = cutover()
     if not enabled:
         return None
+    require_first_attempt()
     if timestamp(enabled) > datetime.now(timezone.utc):
         raise ValueError('activation_in_future')
     repo = os.environ['GITHUB_REPOSITORY']
