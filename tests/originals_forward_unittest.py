@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import originals_forward as f
@@ -20,6 +20,9 @@ PRODUCER_URL = 'https://www.alphaengine.top/api/v1/kmpsummary/summary/detail/123
 
 def text_block(text):
     return {'object': 'block', 'type': 'paragraph', 'paragraph': {'rich_text': [{'type': 'text', 'text': {'content': text}}]}}
+
+def segmented_text(*segments):
+    return [{'type': 'text', 'text': {'content': segment}} for segment in segments]
 
 def sample(published=PUBLISHED, status='已处理', title='Synthetic original', tags=None):
     body = [text_block('Full original paragraph'), text_block('完整译文'),
@@ -87,6 +90,10 @@ class API:
                 b['image'] = {'type':'file','file':{'url':'https://files.notion.so/test.jpg'}}
         if self.mode == 'text_drift':
             self.blocks[0] = text_block('truncated')
+        if self.mode == 'caption_drift':
+            self.blocks[-1]['image']['caption'] = [
+                {'plain_text': 'Alpha'}, {'plain_text': 'Engine'},
+            ]
         progress_callback('target-1', len(blocks), len(blocks))
         return {'id':'target-1'}
 
@@ -318,11 +325,12 @@ class WeeklyForwardTests(unittest.TestCase):
         self.dst.sender_options = ['tmtbreakout']
         self.src.page, self.src.blocks = sample(title='TMTB Weekly', tags=['source/TMTB'])
         self.weekly_state = {**state(), 'route': f.TMTB_WEEKLY.activation_variable}
+        self.upload_image = Mock(return_value='12345678-1234-1234-1234-123456789abc')
 
     def forward(self):
         return f.forward(self.src, self.dst, f.SOURCE_DB, f.TARGET_DB, self.weekly_state, START,
                          save=lambda data: None, image_loader=lambda url: (b'jpeg', 'image/jpeg', '.jpg'),
-                         image_uploader=lambda *args: '12345678-1234-1234-1234-123456789abc',
+                         image_uploader=self.upload_image,
                          route=f.TMTB_WEEKLY)
 
     def existing_edition(self, published):
@@ -345,6 +353,39 @@ class WeeklyForwardTests(unittest.TestCase):
         self.existing_edition('2026-12-06')
         self.assertEqual(self.forward()[0]['status'], 'existing_title_needs_review')
         self.assertEqual(self.dst.creates, 0)
+
+    def set_visible_text(self, block_kind, fragments):
+        if block_kind == 'paragraph':
+            self.src.blocks[0]['paragraph']['rich_text'] = fragments
+        else:
+            self.src.blocks[-2]['image']['caption'] = fragments
+        meta = json.loads(f.rich_text(self.src.blocks[-1])[len(f.MARKER):])
+        meta['sha256'] = hashlib.sha256(document(meta, self.src.blocks[:-1]).encode()).hexdigest()
+        self.src.blocks[-1] = text_block(f.MARKER + json.dumps(meta))
+
+    def test_normal_segmented_paragraph_preserves_complete_visible_text(self):
+        first, second = 'x' * 1000, 'A short continuation.'
+        self.set_visible_text('paragraph', segmented_text(first, second))
+        self.assertEqual(self.forward()[0]['status'], 'complete')
+        self.assertEqual(f.rich_text(self.dst.blocks[0]), first + second)
+        self.upload_image.assert_called_once()
+        self.assertEqual(self.dst.creates, 1)
+
+    def test_split_internal_source_in_body_or_caption_is_rejected_before_upload(self):
+        for kind in ('paragraph', 'image'):
+            with self.subTest(kind=kind):
+                self.src.page, self.src.blocks = sample(title='TMTB Weekly', tags=['source/TMTB'])
+                self.set_visible_text(kind, segmented_text('x' * 995 + 'Alpha', 'Engine'))
+                self.assertEqual(self.forward()[0]['status'], 'held')
+                self.upload_image.assert_not_called()
+                self.assertEqual(self.dst.creates, 0)
+                self.assertEqual(self.weekly_state['documents'], {})
+
+    def test_split_internal_source_on_caption_readback_requires_reconciliation(self):
+        self.dst.mode = 'caption_drift'
+        self.assertEqual(self.forward()[0]['status'], 'held')
+        self.assertEqual(self.forward()[0]['status'], 'needs_reconciliation')
+        self.assertEqual(self.dst.creates, 1)
 
     def test_non_weekly_and_old_weekly_and_missing_time_never_write(self):
         for title, time, expected in (

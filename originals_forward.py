@@ -104,14 +104,15 @@ def save_state(state, route=SEMIANALYSIS):
 
 
 def clean_external(payload, route=SEMIANALYSIS):
-    text = json.dumps(payload, ensure_ascii=False)
+    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
     if FORBIDDEN.search(text) or (route.weekly_only and TMTB_INTERNAL.search(text)):
         raise ValueError('internal_provenance_in_external_payload')
 
 
 def rich_text(block):
+    field = 'caption' if block['type'] == 'image' else 'rich_text'
     return ''.join(x.get('text', {}).get('content', x.get('plain_text', ''))
-                   for x in block[block['type']].get('rich_text', []))
+                   for x in block[block['type']].get(field, []))
 
 
 def read_blocks(api, page):
@@ -390,6 +391,8 @@ def forward(source, target, source_db, target_db, state, enabled_from,
             clean_external(props, route)
             for b in source_blocks:
                 clean_external(b['image'].get('caption', []) if b['type'] == 'image' else b, route)
+                if route.weekly_only:
+                    clean_external(rich_text(b), route)
             upload = image_uploader or (lambda data, mime, suffix: upload_image(target, data, mime, suffix))
             blocks = external_blocks(source_blocks, image_loader, upload)
             clean_external({'properties': props, 'children': blocks}, route)
@@ -412,6 +415,8 @@ def forward(source, target, source_db, target_db, state, enabled_from,
             for expected, actual in zip(blocks, actual_blocks):
                 if expected['type'] != actual['type']:
                     raise ValueError('recipient_block_type_mismatch')
+                if route.weekly_only:
+                    clean_external(rich_text(actual), route)
                 if expected['type'] == 'image':
                     if actual['image'].get('type') != 'file':
                         raise ValueError('recipient_image_not_hosted')
