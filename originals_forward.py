@@ -8,7 +8,8 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -21,8 +22,32 @@ ORIGINAL_URL = re.compile(
     r'https://www\.alphaengine\.top/api/v1/kmpsummary/summary/detail/[^/?#]+/true'
 )
 FORBIDDEN = re.compile(r'alphaengine\.top|alphaengine_doc_id|ALPHAENGINE_', re.I)
+TMTB_INTERNAL = re.compile(r'alpha[\s_-]*engine|inst_2dd2576a', re.I)
 STATE_PATH = Path('sync_receipts/originals_state.json')
 MAX_IMAGE = 20 * 1024 * 1024
+SGT = timezone(timedelta(hours=8))
+TMTB_WEEKLY_TITLE = re.compile(r'^tmtb\s+weekly\b', re.I)
+
+
+@dataclass(frozen=True)
+class OriginalRoute:
+    activation_variable: str
+    state_path: Path
+    sender_keys: frozenset
+    recipient_sender: str
+    weekly_only: bool = False
+
+
+SEMIANALYSIS = OriginalRoute('SEMIANALYSIS_ORIGINALS_FROM', STATE_PATH,
+                            frozenset({'semianalysis'}), 'semianalysis')
+TMTB_WEEKLY = OriginalRoute('TMTB_WEEKLY_ORIGINALS_FROM',
+                           STATE_PATH.with_name('tmtb_weekly_originals_state.json'),
+                           frozenset({'tmtb', 'tmtbreakout', 'tmtbweekly'}), 'tmtbreakout', True)
+
+
+def active_route():
+    return {'semianalysis': SEMIANALYSIS, 'tmtb_weekly': TMTB_WEEKLY}[
+        os.environ.get('ORIGINALS_ROUTE', 'semianalysis')]
 
 
 def timestamp(value):
@@ -32,8 +57,8 @@ def timestamp(value):
     return dt
 
 
-def cutover():
-    raw = os.environ.get('SEMIANALYSIS_ORIGINALS_FROM', '').strip()
+def cutover(route=SEMIANALYSIS):
+    raw = os.environ.get(route.activation_variable, '').strip()
     if not raw:
         return None
     timestamp(raw)
@@ -45,24 +70,42 @@ def require_first_attempt():
         raise ValueError('originals_require_first_run_attempt')
 
 
-def mail_db2_allowed(sender):
-    enabled = cutover()
-    return not (enabled and timestamp(enabled) <= datetime.now(timezone.utc)
-                and sender.casefold().replace(' ', '') == 'semianalysis')
+def sender_key(sender):
+    return re.sub(r'\s+', '', sender.casefold())
 
 
-def save_state(state):
-    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_PATH.with_suffix('.tmp')
+def mail_db2_allowed(sender, subject=''):
+    key = sender_key(sender)
+    if key in SEMIANALYSIS.sender_keys:
+        enabled = cutover(SEMIANALYSIS)
+    elif key in TMTB_WEEKLY.sender_keys and TMTB_WEEKLY_TITLE.match(subject.strip()):
+        enabled = cutover(TMTB_WEEKLY)
+    else:
+        return True
+    return not (enabled and timestamp(enabled) <= datetime.now(timezone.utc))
+
+
+def state_matches(state, enabled, route):
+    expected_route = route.activation_variable if route.weekly_only else None
+    return (state.get('schema') == 'originals_state.v1' and state.get('enabled_from') == enabled
+            and state.get('target') == TARGET_DB and state.get('route') == expected_route
+            and isinstance(state.get('documents'), dict))
+
+
+def save_state(state, route=SEMIANALYSIS):
+    path = route.state_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix('.tmp')
     with tmp.open('w') as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, STATE_PATH)
+    os.replace(tmp, path)
 
 
-def clean_external(payload):
-    if FORBIDDEN.search(json.dumps(payload, ensure_ascii=False)):
+def clean_external(payload, route=SEMIANALYSIS):
+    text = json.dumps(payload, ensure_ascii=False)
+    if FORBIDDEN.search(text) or (route.weekly_only and TMTB_INTERNAL.search(text)):
         raise ValueError('internal_provenance_in_external_payload')
 
 
@@ -232,16 +275,16 @@ def database_properties(api, database, expected):
     return data.get('properties', {})
 
 
-def sender_options(schema, *, allow_missing=False):
+def sender_options(schema, *, allow_missing=False, route=SEMIANALYSIS):
     sender = schema.get('发件人', {})
     if sender.get('type') != 'select':
         raise ValueError('sender_schema_mismatch')
     names = list(dict.fromkeys(
         option['name'] for option in sender['select']['options']
-        if option['name'].casefold().replace(' ', '') == 'semianalysis'
+        if sender_key(option['name']) in route.sender_keys
     ))
     if not names and not allow_missing:
-        raise ValueError('semianalysis_sender_option_missing')
+        raise ValueError('source_sender_option_missing')
     return names
 
 
@@ -250,23 +293,33 @@ def sender_filter(names):
     return filters[0] if len(filters) == 1 else {'or': filters}
 
 
+def edition_day(value):
+    if len(value) == 10:
+        return date.fromisoformat(value)
+    return timestamp(value).astimezone(SGT).date()
+
+
 def forward(source, target, source_db, target_db, state, enabled_from,
-            save=save_state, image_loader=image_bytes, image_uploader=None):
+            save=None, image_loader=image_bytes, image_uploader=None, *, route=SEMIANALYSIS):
+    if save is None:
+        save = lambda data: save_state(data, route)
     start = timestamp(enabled_from)
     if source_db.replace('-', '') != SOURCE_DB or target_db.replace('-', '') != TARGET_DB:
         raise ValueError('database_binding_mismatch')
-    if state.get('enabled_from') != enabled_from or state.get('target') != TARGET_DB:
+    if not state_matches(state, enabled_from, route):
         raise ValueError('state_binding_mismatch')
     source_schema = database_properties(source, source_db, SOURCE_DB)
     target_schema = database_properties(target, target_db, TARGET_DB)
     for name, kind in {'Name': 'title', 'Date': 'date', 'URL': 'url', '类型': 'select'}.items():
         if target_schema.get(name, {}).get('type') != kind:
             raise ValueError('recipient_schema_mismatch')
-    source_senders = sender_options(source_schema)
-    target_senders = sender_options(target_schema, allow_missing=True)
+    source_senders = sender_options(source_schema, route=route)
+    target_senders = sender_options(target_schema, allow_missing=True, route=route)
     if len(target_senders) > 1:
         raise ValueError('recipient_sender_option_ambiguous')
-    target_sender = target_senders[0] if target_senders else 'semianalysis'
+    if route.weekly_only and target_senders and target_senders[0] != route.recipient_sender:
+        raise ValueError('recipient_tmtb_sender_alignment_required')
+    target_sender = target_senders[0] if target_senders else route.recipient_sender
     article_type = 'Article'
     if not any(option['name'] == article_type
                for option in target_schema['类型']['select']['options']):
@@ -278,7 +331,17 @@ def forward(source, target, source_db, target_db, state, enabled_from,
     existing = []
     if target_senders:
         existing = query_all(target, target_db, {'filter': sender_filter(target_senders)})
-    titles = {title_key(p) for p in existing}
+    # Weekly editions share a title. Keep their dates so an earlier edition
+    # cannot block every subsequent issue. One day covers a legacy mail date's
+    # timezone ambiguity while still holding same-edition copies.
+    titles = {}
+    for p in existing:
+        key = title_key(p)
+        if route.weekly_only and not TMTB_WEEKLY_TITLE.match(key):
+            continue
+        value = (p['properties'].get('Date', {}).get('date') or {}).get('start')
+        day = edition_day(value) if route.weekly_only and value else None
+        titles.setdefault(key, set()).add(day)
     results = []
     for page in candidates:
         key = page['id']
@@ -287,6 +350,9 @@ def forward(source, target, source_db, target_db, state, enabled_from,
             results.append({'source_page_id': key, 'status': row['status']})
             continue  # complete and all uncertain writes are terminal until reviewed
         try:
+            if route.weekly_only and not TMTB_WEEKLY_TITLE.match(title_key(page)):
+                results.append({'source_page_id': key, 'status': 'non_weekly_skipped'})
+                continue
             props = page['properties']
             url = props.get('URL', {}).get('url') or ''
             producer_url = ORIGINAL_URL.fullmatch(url)
@@ -305,6 +371,8 @@ def forward(source, target, source_db, target_db, state, enabled_from,
                 results.append({'source_page_id': key, 'status': 'source_in_progress'})
                 continue
             meta, source_blocks = verified_original(page, source_blocks)
+            if route.weekly_only and 'source/TMTB' not in meta['frontmatter'].get('tags', []):
+                raise ValueError('tmtb_source_tag_mismatch')
             published = timestamp(meta['frontmatter']['published_at'])
             if published < start:
                 results.append({'source_page_id': key, 'status': 'before_activation'})
@@ -312,17 +380,19 @@ def forward(source, target, source_db, target_db, state, enabled_from,
             if published > datetime.now(timezone.utc):
                 raise ValueError('publication_in_future')
             normalized = re.sub(r'\s+', ' ', meta['title']).strip().casefold()
-            if normalized in titles:
+            day = edition_day(meta['frontmatter']['published_at']) if route.weekly_only else None
+            previous_days = titles.get(normalized, set())
+            if None in previous_days or any(abs((day - old).days) <= 1 for old in previous_days):
                 results.append({'source_page_id': key, 'status': 'existing_title_needs_review'})
                 continue
-            # Preflight text before any upload. Images are replaced only after validation.
-            for b in source_blocks:
-                if b['type'] != 'image':
-                    clean_external(b)
+            # Check all recipient-visible text before uploading images.
             props = properties(meta, target_sender, article_type)
+            clean_external(props, route)
+            for b in source_blocks:
+                clean_external(b['image'].get('caption', []) if b['type'] == 'image' else b, route)
             upload = image_uploader or (lambda data, mime, suffix: upload_image(target, data, mime, suffix))
             blocks = external_blocks(source_blocks, image_loader, upload)
-            clean_external({'properties': props, 'children': blocks})
+            clean_external({'properties': props, 'children': blocks}, route)
             row = {'status': 'create_intent', 'source_sha256': meta['sha256'],
                    'published_at': meta['frontmatter']['published_at'], 'total_blocks': len(blocks)}
             state['documents'][key] = row
@@ -336,7 +406,7 @@ def forward(source, target, source_db, target_db, state, enabled_from,
             # Read back properties and every block, rather than trusting HTTP success.
             actual_page = target._request('GET', '/pages/' + result['id'], {})
             actual_blocks = read_blocks(target, result['id'])
-            clean_external({'properties': actual_page['properties'], 'blocks': actual_blocks})
+            clean_external({'properties': actual_page['properties'], 'blocks': actual_blocks}, route)
             if len(actual_blocks) != len(blocks):
                 raise ValueError('recipient_block_count_mismatch')
             for expected, actual in zip(blocks, actual_blocks):
@@ -356,12 +426,14 @@ def forward(source, target, source_db, target_db, state, enabled_from,
             actual_type = (actual_properties['类型'].get('select') or {}).get('name')
             if actual_type != article_type:
                 raise ValueError('recipient_article_type_mismatch')
+            if actual_properties['URL']['url'] is not None:
+                raise ValueError('recipient_url_not_blank')
             got_date = actual_properties['Date']['date']['start']
             if timestamp(got_date) != published:
                 raise ValueError('recipient_publication_time_mismatch')
             row.update(status='complete', page_id=result['id'], blocks_confirmed=len(blocks))
             save(state)
-            titles.add(normalized)
+            titles.setdefault(normalized, set()).add(day)
             results.append({'source_page_id': key, 'status': 'complete', 'page_id': result['id']})
         except Exception as exc:
             if row is not None:
@@ -372,20 +444,22 @@ def forward(source, target, source_db, target_db, state, enabled_from,
 
 
 def main():
-    enabled = cutover()
+    route = active_route()
+    enabled = cutover(route)
     if not enabled:
         print('Original forwarding disabled')
         return
     require_first_attempt()
     # This file must be seeded/restored by the fail-closed Actions restore step.
-    state = json.loads(STATE_PATH.read_text())
+    state = json.loads(route.state_path.read_text())
     from sync_substack import NotionAPI, NOTION_API_TOKEN, NOTION_API_TOKEN_2, NOTION_DATABASE_ID, NOTION_DATABASE_ID_2
     if not NOTION_API_TOKEN or not NOTION_API_TOKEN_2:
         raise ValueError('notion_credentials_missing')
     rows = forward(NotionAPI(NOTION_API_TOKEN), NotionAPI(NOTION_API_TOKEN_2),
-                   NOTION_DATABASE_ID, NOTION_DATABASE_ID_2, state, enabled)
+                   NOTION_DATABASE_ID, NOTION_DATABASE_ID_2, state, enabled, route=route)
     receipt = {'enabled_from': enabled, 'results': rows}
-    STATE_PATH.with_name('originals_receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+    receipt_path = route.state_path.with_name(route.state_path.name.replace('_state.', '_receipt.'))
+    receipt_path.write_text(json.dumps(receipt, indent=2) + '\n')
     print(json.dumps(receipt))
     if any(r['status'] in ('held', 'needs_reconciliation', 'create_intent', 'partial', 'existing_title_needs_review') for r in rows):
         raise SystemExit(1)

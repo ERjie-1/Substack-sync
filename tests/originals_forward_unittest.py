@@ -21,11 +21,13 @@ PRODUCER_URL = 'https://www.alphaengine.top/api/v1/kmpsummary/summary/detail/123
 def text_block(text):
     return {'object': 'block', 'type': 'paragraph', 'paragraph': {'rich_text': [{'type': 'text', 'text': {'content': text}}]}}
 
-def sample(published=PUBLISHED, status='已处理'):
+def sample(published=PUBLISHED, status='已处理', title='Synthetic original', tags=None):
     body = [text_block('Full original paragraph'), text_block('完整译文'),
             {'object': 'block', 'type': 'image', 'image': {'type': 'external', 'external': {'url': 'https://wechat.alphaengine.top/kmpsummary/api/v1/summary/file/stream?file_path=a.jpg'}}}]
     fm = {'date': '2026-12-07', 'published_at': published, 'published_at_basis': 'original_html_time', 'alphaengine_doc_id': '123'}
-    meta = {'title': 'Synthetic original', 'frontmatter': fm}
+    if tags:
+        fm['tags'] = tags
+    meta = {'title': title, 'frontmatter': fm}
     meta['sha256'] = hashlib.sha256(document(meta, body).encode()).hexdigest()
     blocks = body + [text_block(f.MARKER + json.dumps(meta))]
     page = {'id': 'source-1', 'properties': {'Name': {'title': [{'text': {'content': meta['title']}}]},
@@ -296,5 +298,83 @@ class RestoreTests(unittest.TestCase):
         data=state();data['enabled_from']='2026-12-06T00:00:00Z'
         self.raw=self.make_zip(data);self.artifact['digest']='sha256:'+hashlib.sha256(self.raw).hexdigest()
         with self.assertRaises(ValueError):restore.restore(self.fetch,lambda a:self.raw)
+
+    def test_tmtb_uses_its_own_journal_and_does_not_reset_after_cutover(self):
+        with patch.dict(os.environ, {f.TMTB_WEEKLY.activation_variable: START}):
+            with self.assertRaisesRegex(ValueError, 'previous_state_unavailable'):
+                restore.restore(self.fetch, lambda a: self.raw, route=f.TMTB_WEEKLY)
+            self.previous['created_at'] = '2026-12-06T23:59:59Z'
+            with patch.object(restore, 'save_state') as save:
+                weekly_state = restore.restore(self.fetch, lambda a: self.raw, route=f.TMTB_WEEKLY)
+            self.assertEqual(weekly_state['route'], f.TMTB_WEEKLY.activation_variable)
+            save.assert_called_once_with(weekly_state, f.TMTB_WEEKLY)
+            self.assertFalse(f.state_matches(weekly_state, START, f.SEMIANALYSIS))
+
+
+class WeeklyForwardTests(unittest.TestCase):
+    def setUp(self):
+        self.src, self.dst = API(True), API()
+        self.src.sender_options = ['TMTB']
+        self.dst.sender_options = ['tmtbreakout']
+        self.src.page, self.src.blocks = sample(title='TMTB Weekly', tags=['source/TMTB'])
+        self.weekly_state = {**state(), 'route': f.TMTB_WEEKLY.activation_variable}
+
+    def forward(self):
+        return f.forward(self.src, self.dst, f.SOURCE_DB, f.TARGET_DB, self.weekly_state, START,
+                         save=lambda data: None, image_loader=lambda url: (b'jpeg', 'image/jpeg', '.jpg'),
+                         image_uploader=lambda *args: '12345678-1234-1234-1234-123456789abc',
+                         route=f.TMTB_WEEKLY)
+
+    def existing_edition(self, published):
+        previous = copy.deepcopy(self.src.page)
+        previous['properties']['Date']['date']['start'] = published
+        self.dst.existing = [previous]
+
+    def test_recurring_title_next_week_is_new_and_retains_all_fields(self):
+        self.existing_edition('2026-11-30')
+        self.assertEqual(self.forward()[0]['status'], 'complete')
+        props = self.dst.created['properties']
+        self.assertEqual(props['发件人']['select']['name'], 'tmtbreakout')
+        self.assertEqual(props['类型']['select']['name'], 'Article')
+        self.assertEqual(props['Date']['date']['start'], PUBLISHED)
+        self.assertIsNone(props['URL']['url'])
+        self.assertEqual(len(self.dst.blocks), 3)
+        f.clean_external({'blocks': self.dst.blocks, 'props': props})
+
+    def test_same_edition_legacy_mail_date_holds(self):
+        self.existing_edition('2026-12-06')
+        self.assertEqual(self.forward()[0]['status'], 'existing_title_needs_review')
+        self.assertEqual(self.dst.creates, 0)
+
+    def test_non_weekly_and_old_weekly_and_missing_time_never_write(self):
+        for title, time, expected in (
+            ('TMTB Morning Wrap', PUBLISHED, 'non_weekly_skipped'),
+            ('TMTB Weekly', '2026-12-06T21:00:00Z', 'before_activation'),
+            ('TMTB Weekly', None, 'held'),
+        ):
+            with self.subTest(title=title, published=time):
+                self.src.page, self.src.blocks = sample(published=time, title=title, tags=['source/TMTB'])
+                self.assertEqual(self.forward()[0]['status'], expected)
+        self.assertEqual(self.dst.creates, 0)
+
+    def test_unknown_spelling_holds_and_absent_option_is_created_by_first_page(self):
+        self.dst.sender_options = ['TMTB']
+        with self.assertRaisesRegex(ValueError, 'recipient_tmtb_sender_alignment_required'):
+            self.forward()
+        self.assertEqual(self.dst.creates, 0)
+        self.dst.sender_options = ['Citrini']
+        self.assertEqual(self.forward()[0]['status'], 'complete')
+        self.assertEqual(self.dst.sender_options, ['Citrini', 'tmtbreakout'])
+
+    def test_mail_guard_is_independent_and_weekly_only(self):
+        with patch.dict(os.environ, {
+            'SEMIANALYSIS_ORIGINALS_FROM': '',
+            f.TMTB_WEEKLY.activation_variable: START,
+        }):
+            self.assertFalse(f.mail_db2_allowed('TMTB', 'TMTB Weekly: Monday'))
+            self.assertTrue(f.mail_db2_allowed('TMTB', 'TMTB Morning Wrap'))
+            self.assertTrue(f.mail_db2_allowed('SemiAnalysis', 'Any subject'))
+        with patch.dict(os.environ, {f.TMTB_WEEKLY.activation_variable: ''}):
+            self.assertTrue(f.mail_db2_allowed('TMTB', 'TMTB Weekly'))
 
 if __name__=='__main__':unittest.main()

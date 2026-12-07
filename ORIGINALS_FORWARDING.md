@@ -1,4 +1,4 @@
-# New SemiAnalysis originals in the existing second database
+# New originals in the existing second database
 
 The second database receives the existing complete bilingual body with images, using
 its Name / Date / URL / 发件人 / 类型 fields. It never receives source-system URLs,
@@ -64,3 +64,20 @@ activation instant, or replay the workflow to erase an uncertain outcome.
 
 Before enabling, record this route and activation in the existing workflow catalog.
 Do not declare delivery until the first new original is observed in the target.
+
+## TMTB Weekly
+
+TMTB Weekly uses the same bound databases, image hosting and receipt pipeline,
+with a separate journal and production variable `TMTB_WEEKLY_ORIGINALS_FROM`.
+Leave this variable unset until the recipient's sender options and the
+publication evidence are confirmed. The required sender is `tmtbreakout`.
+An existing alias with a different spelling holds the route pending alignment.
+If there is no alias, the first eligible page may add `tmtbreakout` by name.
+
+Only producer originals with a TMTB Weekly title and the TMTB source tag are
+eligible. The verified original publication timestamp must be on or after the
+independent activation instant. An ingest date, a collection time, or a provider
+timestamp without a verified timezone does not qualify. Mail to DB1 and other
+TMTB mail keep their existing behavior. Once enabled, only TMTB Weekly mail is
+excluded from DB2. For recurring titles, existing copies within one publication
+day hold for review while earlier weekly editions do not suppress a new issue.

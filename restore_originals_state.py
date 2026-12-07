@@ -9,7 +9,10 @@ import zipfile
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 import requests
-from originals_forward import cutover, require_first_attempt, timestamp, save_state, TARGET_DB
+from originals_forward import (
+    SEMIANALYSIS, TARGET_DB, active_route, cutover, require_first_attempt,
+    save_state, state_matches, timestamp,
+)
 
 
 def api(path):
@@ -22,8 +25,8 @@ def api(path):
     return response.json()
 
 
-def restore(fetch=api, download=None):
-    enabled = cutover()
+def restore(fetch=api, download=None, *, route=SEMIANALYSIS):
+    enabled = cutover(route)
     if not enabled:
         return None
     require_first_attempt()
@@ -62,21 +65,21 @@ def restore(fetch=api, download=None):
             if artifact.get('digest') != 'sha256:' + hashlib.sha256(raw).hexdigest():
                 raise ValueError('receipt_digest_mismatch')
             with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-                name = 'originals_state.json'
+                name = route.state_path.name
                 count = archive.namelist().count(name)
                 if count > 1 or (count and archive.getinfo(name).file_size > 20 * 1024 * 1024):
                     raise ValueError('previous_state_invalid')
                 if count:
                     state = json.loads(archive.read(name))
-        if state is not None:
-            if (state.get('schema') != 'originals_state.v1' or state.get('enabled_from') != enabled
-                    or state.get('target') != TARGET_DB or not isinstance(state.get('documents'), dict)):
-                raise ValueError('previous_state_binding_mismatch')
+        if state is not None and not state_matches(state, enabled, route):
+            raise ValueError('previous_state_binding_mismatch')
     if state is None:
         if not before_activation:
             raise ValueError('previous_state_unavailable')
         state = {'schema': 'originals_state.v1', 'enabled_from': enabled, 'target': TARGET_DB, 'documents': {}}
-    save_state(state)
+        if route.weekly_only:
+            state['route'] = route.activation_variable
+    save_state(state, route)
     return state
 
 
@@ -97,4 +100,4 @@ def download_artifact(repo, artifact):
 
 
 if __name__ == '__main__':
-    restore()
+    restore(route=active_route())
