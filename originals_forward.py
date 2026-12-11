@@ -26,6 +26,21 @@ TMTB_INTERNAL = re.compile(r'alpha[\s_-]*engine|inst_2dd2576a', re.I)
 STATE_PATH = Path('sync_receipts/originals_state.json')
 MAX_IMAGE = 20 * 1024 * 1024
 SGT = timezone(timedelta(hours=8))
+PAGE_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I)
+DOCUMENT_CHECK_CODES = frozenset({
+    'block_pagination_incomplete', 'nested_source_not_supported',
+    'source_completion_marker_invalid', 'source_body_hash_mismatch', 'source_identity_mismatch',
+    'original_publication_time_unknown', 'tmtb_source_tag_mismatch',
+    'tmtb_issue_date_missing_or_invalid', 'publication_in_future',
+    'internal_provenance_in_external_payload', 'source_image_not_external',
+    'unsupported_source_block', 'unsupported_rich_text', 'page_create_unconfirmed',
+    'recipient_page_binding_mismatch', 'recipient_block_count_mismatch',
+    'recipient_block_type_mismatch', 'recipient_nested_block',
+    'recipient_image_not_hosted', 'recipient_text_mismatch', 'recipient_title_mismatch',
+    'recipient_sender_mismatch', 'recipient_article_type_mismatch', 'recipient_url_not_blank',
+    'recipient_issue_date_mismatch', 'recipient_publication_time_mismatch',
+    'reconciliation_source_mismatch',
+})
 TMTB_WEEKLY_TITLE = re.compile(r'^tmtb\s+weekly\b', re.I)
 
 
@@ -311,6 +326,87 @@ def edition_day(value):
     return timestamp(value).astimezone(SGT).date()
 
 
+def readback_text(block):
+    value = rich_text(block)
+    # Producer placeholders and Notion's empty paragraph represent the same blank line.
+    return '' if block['type'] == 'paragraph' and value == '\u200b' else value
+
+
+class RecipientReadbackError(ValueError):
+    def __init__(self, codes):
+        self.codes = tuple(dict.fromkeys(codes))
+        super().__init__(self.codes[0])
+
+
+def verify_recipient(target, page_id, blocks, props, route):
+    page = target._request('GET', '/pages/' + page_id, {})
+    parent = page.get('parent', {}).get('database_id', '')
+    if (page.get('id') != page_id or parent.replace('-', '') != TARGET_DB
+            or page.get('archived') or page.get('in_trash')):
+        raise ValueError('recipient_page_binding_mismatch')
+    actual_blocks = read_blocks(target, page_id)
+    actual_properties = page['properties']
+    errors = []
+    try:
+        clean_external({'properties': actual_properties, 'blocks': actual_blocks}, route)
+        for actual in actual_blocks:
+            clean_external(rich_text(actual), route)
+    except ValueError:
+        errors.append('internal_provenance_in_external_payload')
+    if len(actual_blocks) != len(blocks):
+        errors.append('recipient_block_count_mismatch')
+    for expected, actual in zip(blocks, actual_blocks):
+        if expected['type'] != actual['type']:
+            errors.append('recipient_block_type_mismatch')
+            continue
+        if actual.get('has_children'):
+            errors.append('recipient_nested_block')
+        if actual['type'] == 'image' and (
+            actual['image'].get('type') != 'file' or not actual['image'].get('file', {}).get('url')
+        ):
+            errors.append('recipient_image_not_hosted')
+        if readback_text(expected) != readback_text(actual):
+            errors.append('recipient_text_mismatch')
+    if title_key(page) != title_key({'properties': props}):
+        errors.append('recipient_title_mismatch')
+    for name, error in (('发件人', 'recipient_sender_mismatch'),
+                        ('类型', 'recipient_article_type_mismatch')):
+        if (actual_properties.get(name, {}).get('select') or {}).get('name') != props[name]['select']['name']:
+            errors.append(error)
+    if actual_properties.get('URL', {}).get('url', '') is not None:
+        errors.append('recipient_url_not_blank')
+    expected_date = props['Date']['date']['start']
+    actual_date = actual_properties.get('Date', {}).get('date') or {}
+    got_date = actual_date.get('start')
+    if route.weekly_only:
+        if got_date != expected_date or actual_date.get('end') is not None:
+            errors.append('recipient_issue_date_mismatch')
+    elif not publication_matches(got_date, expected_date) or actual_date.get('end') is not None:
+        errors.append('recipient_publication_time_mismatch')
+    if errors:
+        raise RecipientReadbackError(errors)
+
+
+def publication_matches(actual, expected):
+    if not isinstance(actual, str):
+        return False
+    try:
+        actual_utc = timestamp(actual).astimezone(timezone.utc)
+    except ValueError:
+        return False
+    expected_utc = timestamp(expected).astimezone(timezone.utc)
+    # Notion's Date property can discard seconds and fractional seconds.
+    return actual_utc in (expected_utc, expected_utc.replace(second=0, microsecond=0))
+
+
+def recoverable_write(row):
+    count = row.get('total_blocks')
+    confirmed = row.get('blocks_confirmed')
+    return (row['status'] == 'needs_reconciliation'
+            and isinstance(row.get('page_id'), str) and PAGE_ID.fullmatch(row['page_id'])
+            and type(count) is int and count > 0 and type(confirmed) is int
+            and confirmed == count)
+
 def forward(source, target, source_db, target_db, state, enabled_from,
             save=None, image_loader=image_bytes, image_uploader=None, *, route=SEMIANALYSIS):
     if save is None:
@@ -356,14 +452,19 @@ def forward(source, target, source_db, target_db, state, enabled_from,
         day = edition_day(value) if route.weekly_only and value else None
         titles.setdefault(key, set()).add(day)
     results = []
+    pending = {key for key, row in state['documents'].items() if row['status'] in
+               ('needs_reconciliation', 'create_intent', 'partial')}
     for page in candidates:
         key = page['id']
+        pending.discard(key)
         row = state['documents'].get(key)
-        if row:
+        if row and not recoverable_write(row):
             results.append({'source_page_id': key, 'status': row['status']})
-            continue  # complete and all uncertain writes are terminal until reviewed
+            continue
         try:
             if route.weekly_only and not TMTB_WEEKLY_TITLE.match(title_key(page)):
+                if row is not None:
+                    raise ValueError('reconciliation_source_mismatch')
                 results.append({'source_page_id': key, 'status': 'non_weekly_skipped'})
                 continue
             props = page['properties']
@@ -371,6 +472,8 @@ def forward(source, target, source_db, target_db, state, enabled_from,
             producer_url = ORIGINAL_URL.fullmatch(url)
             status = (props.get('状态', {}).get('select') or {}).get('name')
             if producer_url and status == '处理中':
+                if row is not None:
+                    raise ValueError('reconciliation_source_mismatch')
                 results.append({'source_page_id': key, 'status': 'source_in_progress'})
                 continue
             source_blocks = read_blocks(source, key)
@@ -378,9 +481,13 @@ def forward(source, target, source_db, target_db, state, enabled_from,
                 b['type'] == 'paragraph' and rich_text(b).startswith(MARKER.rstrip())
                 for b in source_blocks
             ):
+                if row is not None:
+                    raise ValueError('reconciliation_source_mismatch')
                 results.append({'source_page_id': key, 'status': 'non_original_skipped'})
                 continue
             if status == '处理中':
+                if row is not None:
+                    raise ValueError('reconciliation_source_mismatch')
                 results.append({'source_page_id': key, 'status': 'source_in_progress'})
                 continue
             meta, source_blocks = verified_original(page, source_blocks)
@@ -396,18 +503,33 @@ def forward(source, target, source_db, target_db, state, enabled_from,
                 before_activation = published < start
                 in_future = published > now
             if before_activation:
+                if row is not None:
+                    raise ValueError('reconciliation_source_mismatch')
                 results.append({'source_page_id': key, 'status': 'before_activation'})
                 continue
             if in_future:
                 raise ValueError('publication_in_future')
             normalized = re.sub(r'\s+', ' ', meta['title']).strip().casefold()
+            props = properties(meta, target_sender, article_type, publication)
+            clean_external(props, route)
+            publication_key = 'issue_date' if route.weekly_only else 'published_at'
+            if row is not None:
+                if (row.get('source_sha256') != meta['sha256']
+                        or row.get(publication_key) != publication
+                        or row['total_blocks'] != len(source_blocks)):
+                    raise ValueError('reconciliation_source_mismatch')
+                verify_recipient(target, row['page_id'], source_blocks, props, route)
+                row['status'] = 'complete'
+                save(state)
+                titles.setdefault(normalized, set()).add(day)
+                results.append({'source_page_id': key, 'status': 'complete',
+                                'page_id': row['page_id'], 'reconciled': True})
+                continue
             previous_days = titles.get(normalized, set())
             if None in previous_days or any(abs((day - old).days) <= 1 for old in previous_days):
                 results.append({'source_page_id': key, 'status': 'existing_title_needs_review'})
                 continue
             # Check all recipient-visible text before uploading images.
-            props = properties(meta, target_sender, article_type, publication)
-            clean_external(props, route)
             for b in source_blocks:
                 clean_external(b['image'].get('caption', []) if b['type'] == 'image' else b, route)
                 if route.weekly_only:
@@ -417,7 +539,7 @@ def forward(source, target, source_db, target_db, state, enabled_from,
             clean_external({'properties': props, 'children': blocks}, route)
             row = {'status': 'create_intent', 'source_sha256': meta['sha256'],
                    'total_blocks': len(blocks)}
-            row['issue_date' if route.weekly_only else 'published_at'] = publication
+            row[publication_key] = publication
             state['documents'][key] = row
             save(state)  # Intent survives any unknown create/append outcome.
             def progress(page_id, count, total):
@@ -426,48 +548,28 @@ def forward(source, target, source_db, target_db, state, enabled_from,
             result = target.create_page_with_all_blocks(target_db, props, blocks, progress_callback=progress)
             if not result.get('id'):
                 raise ValueError('page_create_unconfirmed')
-            # Read back properties and every block, rather than trusting HTTP success.
-            actual_page = target._request('GET', '/pages/' + result['id'], {})
-            actual_blocks = read_blocks(target, result['id'])
-            clean_external({'properties': actual_page['properties'], 'blocks': actual_blocks}, route)
-            if len(actual_blocks) != len(blocks):
-                raise ValueError('recipient_block_count_mismatch')
-            for expected, actual in zip(blocks, actual_blocks):
-                if expected['type'] != actual['type']:
-                    raise ValueError('recipient_block_type_mismatch')
-                if route.weekly_only:
-                    clean_external(rich_text(actual), route)
-                if expected['type'] == 'image':
-                    if actual['image'].get('type') != 'file':
-                        raise ValueError('recipient_image_not_hosted')
-                elif rich_text(expected) != rich_text(actual):
-                    raise ValueError('recipient_text_mismatch')
-            if title_key(actual_page) != normalized:
-                raise ValueError('recipient_title_mismatch')
-            actual_properties = actual_page['properties']
-            actual_sender = (actual_properties['发件人'].get('select') or {}).get('name')
-            if actual_sender != target_sender:
-                raise ValueError('recipient_sender_mismatch')
-            actual_type = (actual_properties['类型'].get('select') or {}).get('name')
-            if actual_type != article_type:
-                raise ValueError('recipient_article_type_mismatch')
-            if actual_properties['URL']['url'] is not None:
-                raise ValueError('recipient_url_not_blank')
-            got_date = actual_properties['Date']['date']['start']
-            if route.weekly_only:
-                if got_date != publication:
-                    raise ValueError('recipient_issue_date_mismatch')
-            elif timestamp(got_date) != published:
-                raise ValueError('recipient_publication_time_mismatch')
+            verify_recipient(target, result['id'], blocks, props, route)
             row.update(status='complete', page_id=result['id'], blocks_confirmed=len(blocks))
             save(state)
             titles.setdefault(normalized, set()).add(day)
             results.append({'source_page_id': key, 'status': 'complete', 'page_id': result['id']})
         except Exception as exc:
-            if row is not None:
+            if row is not None and row['status'] != 'needs_reconciliation':
                 row['status'] = 'needs_reconciliation'
                 save(state)
-            results.append({'source_page_id': key, 'status': 'held', 'error_type': type(exc).__name__})
+            receipt = {'source_page_id': key, 'status': 'held', 'error_type': type(exc).__name__}
+            if isinstance(exc, ValueError):
+                receipt['error_type'] = 'ValueError'
+                codes = exc.codes if isinstance(exc, RecipientReadbackError) else exc.args
+                safe_codes = [code for code in codes if isinstance(code, str)
+                              and code in DOCUMENT_CHECK_CODES]
+                if safe_codes:
+                    receipt['error_code'] = safe_codes[0]
+                    if len(safe_codes) > 1:
+                        receipt['error_codes'] = safe_codes
+            results.append(receipt)
+    for key in sorted(pending):
+        results.append({'source_page_id': key, 'status': state['documents'][key]['status']})
     return results
 
 

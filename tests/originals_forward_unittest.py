@@ -15,6 +15,7 @@ import restore_originals_state as restore
 from canonical_markdown import document
 
 START = '2026-12-07T00:00:00Z'
+TARGET_PAGE = 'aabbccdd-0000-4000-8000-111122223333'
 PUBLISHED = '2026-12-07T01:00:00+00:00'
 WEEKLY_START = '2026-11-29T17:00:00Z'
 ISSUE_DATE = '2026-12-07'
@@ -83,26 +84,28 @@ class API:
         self.creates += 1
         if self.mode == 'create_unknown':
             raise TimeoutError()
-        self.created = {'id': 'target-1', 'properties': copy.deepcopy(props)}
+        self.created = {'id': TARGET_PAGE, 'parent': {'database_id': database},
+                        'properties': copy.deepcopy(props)}
         sender = props['发件人']['select']['name']
         if sender not in self.sender_options:
             self.sender_options.append(sender)
         self.existing.append(self.created)
-        progress_callback('target-1', 0, len(blocks))
+        progress_callback(TARGET_PAGE, 0, len(blocks))
         if self.mode == 'append_unknown':
             raise TimeoutError()
         self.blocks = copy.deepcopy(blocks)
         for b in self.blocks:
             if b['type'] == 'image':
-                b['image'] = {'type':'file','file':{'url':'https://files.notion.so/test.jpg'}}
+                b['image'] = {'type': 'file', 'file': {'url': 'https://files.notion.so/test.jpg'},
+                              'caption': b['image']['caption']}
         if self.mode == 'text_drift':
             self.blocks[0] = text_block('truncated')
         if self.mode == 'caption_drift':
             self.blocks[-1]['image']['caption'] = [
                 {'plain_text': 'Alpha'}, {'plain_text': 'Engine'},
             ]
-        progress_callback('target-1', len(blocks), len(blocks))
-        return {'id':'target-1'}
+        progress_callback(TARGET_PAGE, len(blocks), len(blocks))
+        return {'id':TARGET_PAGE}
 
 def state():
     return {'schema':'originals_state.v1','target':f.TARGET_DB,'enabled_from':START,'documents':{}}
@@ -220,7 +223,7 @@ class ForwardTests(unittest.TestCase):
         self.dst.mode='append_unknown'
         self.run_forward();self.run_forward()
         self.assertEqual(self.dst.creates,1)
-        self.assertEqual(self.state['documents']['source-1']['page_id'],'target-1')
+        self.assertEqual(self.state['documents']['source-1']['page_id'],TARGET_PAGE)
     def test_repeat_completed_zero_writes(self):
         self.run_forward();self.run_forward()
         self.assertEqual(self.dst.creates,1)
@@ -243,6 +246,88 @@ class ForwardTests(unittest.TestCase):
         self.dst.mode='text_drift'
         self.run_forward()
         self.assertEqual(self.state['documents']['source-1']['status'],'needs_reconciliation')
+    def test_publication_requires_exact_instant_or_truncated_utc_minute(self):
+        expected = '2026-12-10T02:40:53.520Z'
+        for date in ('2026-12-10T02:40:53.520+00:00', '2026-12-10T10:40:00.000+08:00'):
+            self.assertTrue(f.publication_matches(date, expected), date)
+        for date in ('2026-12-10', '2026-12-10T02:40:00', '2026-12-10T02:39:00Z',
+                     '2026-12-10T02:41:00Z', '2026-12-10T02:40:01Z',
+                     '2026-12-10T02:40:53Z', '2026-12-11T02:40:00Z'):
+            self.assertFalse(f.publication_matches(date, expected), date)
+
+    def prepare_reconciliation(self):
+        self.src.page, self.src.blocks = sample(published='2026-12-10T02:40:53.520Z')
+        self.dst.mode = 'text_drift'
+        self.assertEqual(self.run_forward()[0]['error_code'], 'recipient_text_mismatch')
+        self.dst.blocks[0] = copy.deepcopy(self.src.blocks[0])
+        self.dst.created['properties']['Date']['date']['start'] = '2026-12-10T10:40:00.000+08:00'
+        return self.state['documents']['source-1']
+
+    def test_full_confirmed_page_reconciles_with_gets_and_no_writes(self):
+        row = self.prepare_reconciliation()
+        with patch.object(self.dst, 'create_page_with_all_blocks', side_effect=AssertionError), \
+             patch.object(f, 'external_blocks', side_effect=AssertionError), \
+             patch.object(self.dst, '_request', wraps=self.dst._request) as api:
+            result = self.run_forward()[0]
+        self.assertEqual(result, {'source_page_id': 'source-1', 'status': 'complete',
+                                  'page_id': TARGET_PAGE, 'reconciled': True})
+        self.assertEqual(row['published_at'], '2026-12-10T02:40:53.520Z')
+        self.assertEqual(row['status'], 'complete')
+        self.assertEqual([c.args[0] for c in api.call_args_list], ['GET', 'GET', 'GET'])
+        self.assertEqual(self.run_forward()[0]['status'], 'complete')
+        self.assertEqual(self.dst.creates, 1)
+
+    def test_ineligible_journal_stays_held_without_recipient_page_access(self):
+        row = self.prepare_reconciliation()
+        original = row.copy()
+        mutations = ({'page_id': None}, {'blocks_confirmed': 2}, {'blocks_confirmed': True},
+                     {'source_sha256': 'wrong'}, {'total_blocks': 4, 'blocks_confirmed': 4},
+                     {'published_at': PUBLISHED})
+        for update in mutations:
+            with self.subTest(update=update):
+                row.update(original)
+                row.update(update)
+                with patch.object(self.dst, '_request', wraps=self.dst._request) as api:
+                    self.assertIn(self.run_forward()[0]['status'], ('held', 'needs_reconciliation'))
+                self.assertEqual(len(api.call_args_list), 1)  # Schema only.
+                self.assertEqual(row['status'], 'needs_reconciliation')
+        self.assertEqual(self.dst.creates, 1)
+
+    def test_missing_source_candidate_does_not_silently_complete(self):
+        row = self.prepare_reconciliation()
+        with patch.object(self.src, 'query_database', return_value={'results': [], 'has_more': False}):
+            self.assertEqual(self.run_forward()[0]['status'], 'needs_reconciliation')
+        self.assertEqual(row['status'], 'needs_reconciliation')
+
+    def test_readback_diagnostics_collect_text_image_and_date_failures(self):
+        row = self.prepare_reconciliation()
+        self.dst.blocks[0] = text_block('wrong')
+        self.dst.blocks[-1]['image']['type'] = 'external'
+        self.dst.created['properties']['Date']['date']['start'] = '2026-12-10T02:41:00Z'
+        result = self.run_forward()[0]
+        self.assertEqual(result['error_codes'], ['recipient_text_mismatch',
+                                                  'recipient_image_not_hosted',
+                                                  'recipient_publication_time_mismatch'])
+        self.assertEqual(row['status'], 'needs_reconciliation')
+        self.assertEqual(self.dst.creates, 1)
+
+    def test_reconciliation_rejects_a_page_in_another_database(self):
+        row = self.prepare_reconciliation()
+        self.dst.created['parent']['database_id'] = f.SOURCE_DB
+        self.assertEqual(self.run_forward()[0]['error_code'], 'recipient_page_binding_mismatch')
+        self.assertEqual(row['status'], 'needs_reconciliation')
+
+    def test_arbitrary_value_error_is_not_copied_to_receipt(self):
+        self.prepare_reconciliation()
+        with patch.object(f, 'verify_recipient', side_effect=ValueError('private_value')):
+            result = self.run_forward()[0]
+        self.assertEqual(result, {'source_page_id': 'source-1', 'status': 'held',
+                                  'error_type': 'ValueError'})
+
+    def test_empty_placeholder_normalization_never_strips_nonempty_text(self):
+        self.assertEqual(f.readback_text(text_block('\u200b')), '')
+        self.assertEqual(f.readback_text(text_block('a\u200b')), 'a\u200b')
+
     def test_naive_timestamp_rejected(self):
         with self.assertRaises(ValueError):f.timestamp('2026-12-07T01:00:00')
     def test_mail_single_owner_and_disabled_compatibility(self):
@@ -393,8 +478,23 @@ class WeeklyForwardTests(unittest.TestCase):
 
     def test_split_internal_source_on_caption_readback_requires_reconciliation(self):
         self.dst.mode = 'caption_drift'
-        self.assertEqual(self.forward()[0]['status'], 'held')
-        self.assertEqual(self.forward()[0]['status'], 'needs_reconciliation')
+        for _ in range(2):
+            result = self.forward()[0]
+            self.assertEqual(result['status'], 'held')
+            self.assertEqual(result['error_code'], 'internal_provenance_in_external_payload')
+            self.assertIn('recipient_text_mismatch', result['error_codes'])
+        self.assertEqual(self.weekly_state['documents']['source-1']['status'], 'needs_reconciliation')
+        self.assertEqual(self.dst.creates, 1)
+
+    def test_weekly_reconciliation_still_requires_exact_date_only(self):
+        self.dst.mode = 'text_drift'
+        self.assertEqual(self.forward()[0]['error_code'], 'recipient_text_mismatch')
+        self.dst.blocks[0] = copy.deepcopy(self.src.blocks[0])
+        self.dst.created['properties']['Date']['date']['start'] = ISSUE_DATE + 'T00:00:00Z'
+        self.assertEqual(self.forward()[0]['error_code'], 'recipient_issue_date_mismatch')
+        self.dst.created['properties']['Date']['date']['start'] = ISSUE_DATE
+        result = self.forward()[0]
+        self.assertTrue(result['reconciled'])
         self.assertEqual(self.dst.creates, 1)
 
     def test_non_weekly_same_day_old_future_and_invalid_issue_dates_never_write(self):
