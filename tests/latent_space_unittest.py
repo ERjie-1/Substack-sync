@@ -23,7 +23,7 @@ def load():
 class LatentSpaceTests(unittest.TestCase):
     def setUp(self): self.n = load()
     def test_new_and_old_senders_same_source_and_exclusion(self):
-        addresses = ['swyx@substack.com', 'swyx+ainews@substack.com', 'lspace@mail.beehiiv.com']
+        addresses = ['swyx@substack.com', 'swyx+ainews@substack.com', 'lspace@mail.beehiiv.com', 'lspace@mail.latent.space']
         for address in addresses:
             self.assertIn(address, self.n['GMAIL_QUERY'])
             self.assertEqual(self.n['extract_sender_tag']('Latent Space <'+address+'>'), 'LatentSpace')

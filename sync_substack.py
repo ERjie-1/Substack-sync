@@ -170,6 +170,7 @@ GMAIL_QUERY = '''from:(
     swyx@substack.com OR
     swyx+ainews@substack.com OR
     lspace@mail.beehiiv.com OR
+    lspace@mail.latent.space OR
     streetsignal@substack.com OR
     alphaseeker84@substack.com OR
     benjaminusagi267@substack.com
@@ -196,6 +197,7 @@ SOURCE_MAPPING = {
     'swyx@substack.com': 'LatentSpace',
     'swyx+ainews@substack.com': 'LatentSpace',
     'lspace@mail.beehiiv.com': 'LatentSpace',
+    'lspace@mail.latent.space': 'LatentSpace',
     'streetsignal@substack.com': 'streetsignal',
     'alphaseeker84@substack.com': 'Elliot',
     'benjaminusagi267@substack.com': '本杰明',
