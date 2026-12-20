@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import unquote, urlencode, urlsplit
 
 import requests
 
@@ -33,6 +33,9 @@ DOCUMENT_CHECK_CODES = frozenset({
     'original_publication_time_unknown', 'tmtb_source_tag_mismatch',
     'tmtb_issue_date_missing_or_invalid', 'publication_in_future',
     'internal_provenance_in_external_payload', 'source_image_not_external',
+    'image_origin_not_allowlisted', 'image_download_failed', 'image_over_single_part_limit',
+    'image_bytes_not_supported', 'file_upload_create_failed', 'file_upload_id_invalid',
+    'file_upload_send_failed',
     'unsupported_source_block', 'unsupported_rich_text', 'page_create_unconfirmed',
     'recipient_page_binding_mismatch', 'recipient_block_count_mismatch',
     'recipient_block_type_mismatch', 'recipient_nested_block',
@@ -201,12 +204,42 @@ def publication_value(fm, route):
     return published
 
 
-def image_bytes(url):
-    parsed = urlsplit(url)
-    if (parsed.scheme != 'https' or parsed.hostname != 'wechat.alphaengine.top'
-            or parsed.path != '/kmpsummary/api/v1/summary/file/stream'
-            or parsed.username or parsed.password or parsed.port not in (None, 443)):
+def allowed_image_url(url):
+    if not isinstance(url, str) or re.search(r'[\s\x00-\x1f\x7f\\]', url):
+        return False
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme != 'https':
+        return False
+    # Match the entire authority, excluding userinfo, subdomains and other ports.
+    host = parsed.netloc.lower().removesuffix(':443')
+    if host == 'wechat.alphaengine.top':
+        return parsed.path == '/kmpsummary/api/v1/summary/file/stream'
+    prefix = {'substackcdn.com': '/image/fetch/',
+              'substack-post-media.s3.amazonaws.com': '/public/images/'}.get(host)
+    path = parsed.path
+    if not prefix or not path.startswith(prefix) or not path[len(prefix):].strip('/'):
+        return False
+    # CDN paths embed escaped URLs. Reject dot segments even under repeated encoding.
+    for _ in range(4):
+        if '\\' in path or re.search(r'[\x00-\x1f\x7f]', path) or '..' in path.split('/'):
+            return False
+        decoded = unquote(path)
+        if decoded == path:
+            return True
+        path = decoded
+    return False
+
+
+def check_image_url(url):
+    if not allowed_image_url(url):
         raise ValueError('image_origin_not_allowlisted')
+
+
+def image_bytes(url):
+    check_image_url(url)
     session = requests.Session()
     session.trust_env = False
     with session.get(url, timeout=30, allow_redirects=False, stream=True) as response:
@@ -253,30 +286,44 @@ def upload_image(api, data, mime, suffix):
 
 
 def external_blocks(blocks, image_loader, image_uploader):
-    out, cache = [], {}
+    # Build and validate every block before the first download or upload.
+    out, images = [], {}
     for original in blocks:
-        kind = original['type']
-        if kind == 'image':
-            url = original[kind].get('external', {}).get('url')
-            if not url:
-                raise ValueError('source_image_not_external')
-            if url not in cache:
-                data, mime, suffix = image_loader(url)
-                cache[url] = image_uploader(data, mime, suffix)
-            block = {'object': 'block', 'type': 'image', 'image': {
-                'type': 'file_upload', 'file_upload': {'id': cache[url]},
-                'caption': copy.deepcopy(original[kind].get('caption', []))}}
-        elif kind in ('paragraph', 'heading_1', 'heading_2', 'heading_3', 'bulleted_list_item'):
-            rt = []
-            for item in original[kind].get('rich_text', []):
-                if item.get('type', 'text') != 'text':
-                    raise ValueError('unsupported_rich_text')
-                rt.append({k: copy.deepcopy(item[k]) for k in ('type', 'text', 'annotations') if k in item})
-            block = {'object': 'block', 'type': kind, kind: {'rich_text': rt}}
-        else:
+        kind = original.get('type') if isinstance(original, dict) else None
+        if kind not in ('image', 'paragraph', 'heading_1', 'heading_2', 'heading_3', 'bulleted_list_item'):
             raise ValueError('unsupported_source_block')
+        source = original.get(kind)
+        if not isinstance(source, dict):
+            raise ValueError('unsupported_source_block')
+        field = 'caption' if kind == 'image' else 'rich_text'
+        items = source.get(field, [] if kind == 'image' else None)
+        if not isinstance(items, list):
+            raise ValueError('unsupported_rich_text')
+        rt = []
+        for item in items:
+            if (not isinstance(item, dict) or item.get('type') != 'text'
+                    or not isinstance(item.get('text'), dict)
+                    or not isinstance(item['text'].get('content'), str)):
+                raise ValueError('unsupported_rich_text')
+            rt.append({k: copy.deepcopy(item[k]) for k in ('type', 'text', 'annotations') if k in item})
+        payload = {field: rt}
+        if kind == 'image':
+            external = source.get('external')
+            if source.get('type') != 'external' or not isinstance(external, dict) or not external.get('url'):
+                raise ValueError('source_image_not_external')
+            url = external['url']
+            check_image_url(url)
+            payload.update(type='file_upload', file_upload={})
+            images.setdefault(url, []).append(payload['file_upload'])
+        block = {'object': 'block', 'type': kind, kind: payload}
         clean_external(block)
         out.append(block)
+
+    for url, destinations in images.items():
+        data, mime, suffix = image_loader(url)
+        upload_id = image_uploader(data, mime, suffix)
+        for destination in destinations:
+            destination['id'] = upload_id
     return out
 
 
