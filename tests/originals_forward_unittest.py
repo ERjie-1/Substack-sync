@@ -337,6 +337,77 @@ class ForwardTests(unittest.TestCase):
             self.assertTrue(f.mail_db2_allowed('Citrini'))
         with patch.dict(os.environ,{'SEMIANALYSIS_ORIGINALS_FROM':''}):
             self.assertTrue(f.mail_db2_allowed('SemiAnalysis'))
+    def test_native_image_sources_rehosted_once_per_url(self):
+        urls = ['https://substackcdn.com/image/fetch/$s_!aD_m!,w_1100,c_limit/'
+                'https%3A%2F%2Fsubstack-post-media.s3.amazonaws.com%2Fpublic%2Fimages%2Fa.png',
+                'https://substack-post-media.s3.amazonaws.com:443/public/images/a.png']
+        blocks = []
+        for url in urls + urls:
+            image = copy.deepcopy(self.src.blocks[-2])
+            image['image']['external']['url'] = url
+            blocks.append(image)
+        upload = Mock(side_effect=['first', 'second'])
+        with patch.object(f.requests, 'Session') as session:
+            get = session.return_value.get
+            response = get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.iter_content.return_value = [b'\xff\xd8\xff']
+            output = f.external_blocks(blocks, f.image_bytes, upload)
+            self.assertEqual([c.args[0] for c in get.call_args_list], urls)
+            for c in get.call_args_list:
+                self.assertIs(c.kwargs['allow_redirects'], False)
+        self.assertEqual(upload.call_count, 2)
+        self.assertEqual([b['image']['file_upload']['id'] for b in output],
+                         ['first', 'second'] * 2)
+        self.assertNotIn('https', json.dumps(output))
+
+    def test_preflight_rejects_late_invalid_blocks_without_network(self):
+        first = self.src.blocks[-2]
+        bad_caption = copy.deepcopy(first)
+        bad_caption['image']['caption'] = [{'type': 'mention'}]
+        for last, code in [
+                (bad_caption, 'unsupported_rich_text'),
+                ({'type': 'image', 'image': {'type': 'file'}}, 'source_image_not_external'),
+                ({'type': 'divider'}, 'unsupported_source_block'),
+                ({'type': 'paragraph', 'paragraph': {'rich_text': [{'type': 'equation'}]}},
+                 'unsupported_rich_text')]:
+            loader, upload = Mock(), Mock()
+            with self.assertRaisesRegex(ValueError, code):
+                f.external_blocks([first, last], loader, upload)
+            loader.assert_not_called()
+            upload.assert_not_called()
+
+    def test_unsafe_late_image_holds_without_upload_or_url_in_receipt(self):
+        prefix = 'https://substackcdn.com/image/fetch/'
+        for url in ['https://eotrx.substackcdn.com/image/fetch/a',
+                    'https://email.mg1.substack.com/image/fetch/a',
+                    'https://substackcdn.com/other/a', 'https://substackcdn.com:444/image/fetch/a',
+                    'https://@substackcdn.com/image/fetch/a', 'http://substackcdn.com/image/fetch/a',
+                    'https://substack-post-media.s3.amazonaws.com/public/images/../a',
+                    'https://substack-post-media.s3.amazonaws.com/private/a',
+                    prefix + '../a', prefix + '%2e%2E%2fa', prefix + '%252e%252e%255ca']:
+            with self.subTest(url=url):
+                _, blocks = sample()
+                meta = json.loads(f.rich_text(blocks.pop())[len(f.MARKER):])
+                for i in range(17):
+                    image = copy.deepcopy(blocks[-1])
+                    image['image']['external']['url'] += str(i)
+                    blocks.append(image)
+                blocks[-1]['image']['external']['url'] = url + '?private=secret'
+                meta['sha256'] = hashlib.sha256(document(meta, blocks).encode()).hexdigest()
+                self.src.blocks = blocks + [text_block(f.MARKER + json.dumps(meta))]
+                loader, upload = Mock(), Mock()
+                result = f.forward(self.src, self.dst, f.SOURCE_DB, f.TARGET_DB, self.state,
+                                   START, save=self.saved.append, image_loader=loader,
+                                   image_uploader=upload)
+                self.assertEqual(result, [{'source_page_id': 'source-1', 'status': 'held',
+                                           'error_type': 'ValueError',
+                                           'error_code': 'image_origin_not_allowlisted'}])
+                loader.assert_not_called()
+                upload.assert_not_called()
+                self.assertEqual(self.dst.creates, 0)
+                self.assertEqual(self.state['documents'], {})
+
     def test_image_unsafe_origin(self):
         for url in ['http://localhost/a','https://example.com/a','https://wechat.alphaengine.top.evil/a']:
             with self.assertRaises(ValueError):f.image_bytes(url)
